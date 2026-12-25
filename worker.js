@@ -100,8 +100,11 @@ const USER_HELP_TEXT = [
 const ADMIN_HELP_TEXT = [
   "机器人管理指令：",
   "",
-  "/ban - 封禁该用户",
-  "/unban - 解除封禁",
+  "/settings - 打开设置",
+  "/welcome 语言代码 - 编辑欢迎语",
+  "/ack - 设置转发成功回执",
+  "管理群保留 /ban 和 /unban",
+
   "/words - 查看使用屏蔽词",
   "/addword 关键词 - 添加屏蔽词",
   "/delword 关键词 - 删除屏蔽词",
@@ -161,7 +164,123 @@ const ADMIN_COMMAND_NAMES = new Set([
 
 // 命令菜单版本号：改动 USER_COMMANDS / ADMIN_COMMANDS 后改这个值，
 // Worker 下次冷启动时自动重新注册菜单，不用手动跑 /setmenu。
-const MENU_VERSION = "2026-12-24-antispam2";
+const MENU_VERSION = "private-settings-v1";
+
+const GROUP_COMMANDS = ADMIN_COMMANDS.filter(c => ["ban","unban"].includes(c.command));
+const PRIVATE_COMMANDS = [...USER_COMMANDS, {command:"settings",description:"欢迎语、转发回执与管理工具"},
+  ...ADMIN_COMMANDS.filter(c => !GROUP_COMMANDS.includes(c))];
+const WELCOME = {
+  zh:"👋 欢迎联系！请直接发送你的问题，我们会尽快回复。",
+  "zh-hant":"👋 歡迎聯絡！請直接傳送你的問題，我們會盡快回覆。",
+  en:"👋 Welcome! Send your question here and we’ll reply as soon as possible.",
+  ja:"👋 ようこそ！ご質問をお送りください。できるだけ早く返信します。",
+  ko:"👋 환영합니다! 문의를 남겨 주시면 최대한 빨리 답변드리겠습니다.",
+  ru:"👋 Добро пожаловать! Напишите свой вопрос, и мы ответим как можно скорее.",
+  es:"👋 ¡Hola! Envíanos tu consulta y te responderemos lo antes posible.",
+  fr:"👋 Bienvenue ! Envoyez votre question, nous vous répondrons dès que possible.",
+  de:"👋 Willkommen! Schreib uns deine Frage. Wir antworten so bald wie möglich.",
+  pt:"👋 Olá! Envie sua pergunta e responderemos assim que possível.",
+  ar:"👋 مرحبًا! أرسل سؤالك وسنرد عليك في أقرب وقت.",
+  vi:"👋 Xin chào! Hãy gửi câu hỏi, chúng tôi sẽ phản hồi sớm nhất có thể."
+};
+function locale(code) {
+  return String(code || "").toLowerCase().replaceAll("_","-");
+}
+function localeKeys(code) {
+  const tag = locale(code);
+  return [...new Set([tag, /^zh-(tw|hk|mo|hant)\b/.test(tag) ? "zh-hant" : "", tag.split("-")[0]].filter(Boolean))];
+}
+function languageLabel(user) {
+  const code = user.language_code;
+  if (!code) return "未提供";
+  try { return new Intl.DisplayNames(["zh"],{type:"language"}).of(code) + " (" + code + ")"; }
+  catch { return code; }
+}
+async function greeting(env, code) {
+  const keys = localeKeys(code);
+  for (const k of keys) {
+    const raw = await hotGet(env,"welcome:"+k);
+    if (raw) return JSON.parse(raw);
+    if (Object.hasOwn(WELCOME,k)) return {text:WELCOME[k]};
+  }
+  const fallback = await hotGet(env,"welcome:default");
+  return fallback ? JSON.parse(fallback) : {text:WELCOME.en};
+}
+async function deliverGreeting(env, id, code) {
+  const item = await greeting(env,code);
+  const body = {chat_id:id,...item};
+  const method = item.photo ? "sendPhoto" : "sendMessage";
+  const key = item.photo ? "caption_entities" : "entities";
+  try { await tg(method,body,env); }
+  catch {
+    // Keep the Unicode fallback when custom emoji cannot be sent.
+    delete body[key];
+    try { await tg(method,body,env); }
+    catch { await tg("sendMessage",{chat_id:id,text:item.caption || item.text || WELCOME.en},env); }
+  }
+}
+const PANEL = [
+  [{text:"👋 欢迎语",callback_data:"cfg:welcome"},{text:"💬 转发回执",callback_data:"cfg:ack"}],
+  [{text:"📊 统计",callback_data:"cfg:stats"},{text:"🛡 反广告",callback_data:"cfg:antispam"}],
+  [{text:"屏蔽词",callback_data:"cfg:words"},{text:"封禁名单",callback_data:"cfg:banned"}],
+  [{text:"全部管理命令",callback_data:"cfg:help"}]
+];
+async function privateSettings(message, env, cmd, arg) {
+  const id = message.from.id;
+  const say = (text, markup) => tg("sendMessage",{chat_id:id,text,reply_markup:markup},env);
+  const prompt = message.reply_to_message;
+  const editing = prompt?.from?.is_bot && prompt.text?.startsWith("⚙️ 编辑");
+  if (!editing && !["/settings","/welcome","/ack","/help"].includes(cmd) && !ADMIN_COMMAND_NAMES.has(cmd)) return false;
+  if (!(await isGroupAdmin(message,env))) return true;
+  if (editing && !["/ack","/settings","/welcome"].includes(cmd)) {
+    const key = "edit:"+id+":"+prompt.message_id;
+    const target = await hotGet(env,key);
+    if (!target) return say("编辑已结束，请重新打开 /settings。");
+    if (cmd === "/cancel") { await hotDelete(env,key); return say("已取消。"); }
+    const ack = target === "receipt";
+    const photo = message.photo?.at(-1)?.file_id;
+    if (message.media_group_id || (ack ? !message.text : !message.text && !photo))
+      return say("请回复原提示，发送"+(ack ? "一条文字。" : "一条文字或单张图片，可带说明。"));
+    const value = ack ? {text:message.text} : photo ?
+      {photo,caption:message.caption || "",caption_entities:message.caption_entities} :
+      {text:message.text,entities:message.entities};
+    if (!await hotPut(env,target,JSON.stringify(value))) return say("保存失败，请重试。");
+    await hotDelete(env,key);
+    await say("已保存。下方是预览。");
+    if (ack) await say(value.text);
+    else await deliverGreeting(env,id,target.slice(8));
+    return true;
+  }
+  if (cmd === "/settings") {
+    await tg("setMyCommands",{commands:PRIVATE_COMMANDS,scope:{type:"chat",chat_id:id}},env).catch(()=>{});
+    return say("⚙️ 机器人设置\n仅管理群管理员可用。封禁和解封请在管理群操作。",{inline_keyboard:PANEL});
+  }
+  if (cmd === "/welcome" || cmd === "/ack") {
+    const ack = cmd === "/ack";
+    const [lang,action] = locale(arg).split(/\s+/);
+    if (!ack && !/^(default|[a-z]{2,3}(-[a-z0-9]{2,8})*)$/.test(lang)) {
+      return say("选择语言，或发送 /welcome fr 等语言代码。\n按 Telegram 界面语言匹配。未支持的语言使用默认欢迎语。\n预览 /welcome zh preview\n恢复 /welcome zh reset",{inline_keyboard:[
+        [{text:"简体中文",callback_data:"cfg:welcome zh"},{text:"繁體中文",callback_data:"cfg:welcome zh-hant"}],
+        [{text:"English",callback_data:"cfg:welcome en"},{text:"日本語",callback_data:"cfg:welcome ja"}],
+        [{text:"Русский",callback_data:"cfg:welcome ru"},{text:"默认",callback_data:"cfg:welcome default"}]
+      ]});
+    }
+    const target = ack ? "receipt" : "welcome:"+lang;
+    if ((ack ? lang : action) === "reset") {
+      await hotDelete(env,target); return say("已恢复默认设置。");
+    }
+    if (ack && lang === "off") return say(await hotPut(env,target,'{"off":true}') ? "已关闭转发回执。" : "保存失败。");
+    if (!ack && action === "preview") { await deliverGreeting(env,id,lang); return true; }
+    const hint = ack ? "转发回执\n回复此消息，发送每次转发成功后显示的文字。\n关闭 /ack off · 恢复首次提示 /ack reset" :
+      "欢迎语 ("+lang+")\n回复此消息，发送文字或一张带说明的图片，可包含自定义表情。";
+    const sent = await say("⚙️ 编辑"+hint+"\n10 分钟内有效。取消请回复 /cancel。",{force_reply:true});
+    if (!await hotPut(env,"edit:"+id+":"+sent.message_id,target,600)) await say("编辑暂不可用，请重试。");
+    return true;
+  }
+  await handleAdminCommand(message,message.text,env);
+  return true;
+}
+
 
 async function ensureMenuRegistered(env) {
   try {
@@ -180,12 +299,13 @@ async function registerCommands(env) {
   const adminId = adminChatId(env);
   await tg("setMyCommands", { commands: USER_COMMANDS, scope: { type: "default" } }, env);
   await tg("setMyCommands", { commands: USER_COMMANDS, scope: { type: "all_private_chats" } }, env);
-  await tg("setMyCommands", { commands: USER_COMMANDS, scope: { type: "chat", chat_id: adminId } }, env);
-  await tg("setMyCommands", { commands: ADMIN_COMMANDS, scope: { type: "chat_administrators", chat_id: adminId } }, env);
+  await tg("setMyCommands", { commands: GROUP_COMMANDS, scope: { type: "chat", chat_id: adminId } }, env);
+  await tg("setMyCommands", { commands: GROUP_COMMANDS, scope: { type: "chat_administrators", chat_id: adminId } }, env);
+
   // 机器人说明一律用简体中文。
   await tg("setMyShortDescription", { short_description: "直接发消息联系管理员。" }, env);
   await tg("setMyDescription", { description: USER_HELP_TEXT }, env);
-  return { userCommands: USER_COMMANDS.length, adminCommands: ADMIN_COMMANDS.length };
+  return { userCommands: USER_COMMANDS.length, adminCommands: PRIVATE_COMMANDS.length };
 }
 
 // Webhook 自检：edited_message 必须在 allowed_updates 里，编辑事件才会
@@ -897,9 +1017,10 @@ async function getTopicForUser(userId, user, env, state = null) {
     `昵称：${displayName(user)}`,
     `用户名：${usernameText(user)}`,
     `用户 ID：${userId}`,
+    `用户语言：${languageLabel(user)}`,
     "",
     "直接在本话题内回复，即可发送给用户。",
-    "管理命令也可在本话题或 General 中使用。"
+    "本话题可用 /ban、/unban，其他设置请私聊机器人发送 /settings。"
   ].join("\n");
 
   // 建一个新话题、保存映射并发送资料卡，返回话题 ID 与发卡结果。
@@ -1193,7 +1314,7 @@ async function ensureDefaultWords(env) {
       text: [
         `📚 已配置默认屏蔽词（共 ${DEFAULT_BLOCKED_WORDS.length} 个），关键词过滤默认开启，命中即封禁。`,
         "",
-        "发送 /words 查看当前屏蔽词，/addword 关键词 添加，/delword 关键词 删除，可按需自定义修改。",
+        "私聊机器人发送 /words 查看当前屏蔽词，/addword 关键词 添加，/delword 关键词 删除，可按需自定义修改。",
         "反广告平台拦截默认标准强度，发送 /antispam 可调整。"
       ].join("\n")
     }, env);
@@ -2270,25 +2391,21 @@ async function sendVerifyPrompt(message, env, force = false) {
     if (now - last < 10 * 60 * 1000) return;
   }
   await hotPut(env, `vprompt:${userId}`, String(now), 3600);
+  const chinese = locale(message.from.language_code).startsWith("zh");
   const keyboard = {
     inline_keyboard: [[
       ...(selfOrigin
-        ? [{ text: "🧩 滑动验证", web_app: { url: `${selfOrigin}/verify` } }]
+        ? [{ text: chinese ? "🧩 滑动验证" : "🧩 Slide", web_app: { url: `${selfOrigin}/verify` } }]
         : []),
-      { text: "🧮 答题验证", callback_data: "vnet" }
+      { text: chinese ? "🧮 答题验证" : "🧮 Quiz", callback_data: "vnet" }
     ]]
   };
   // 发新提示前先删掉旧提示，聊天里只留最新一条验证消息。
   await deleteVerifyPrompts(userId, env);
   const sent = await tg("sendMessage", {
     chat_id: message.chat.id,
-    text: [
-      "👋 第一次联系需要先完成一次真人验证。",
-      "",
-      "点击下方按钮，滑动验证或答题即可通过验证——只需这一次，之后直接聊天。",
-      "",
-      "验证完成后，你刚才发送的消息会自动转给管理员。"
-    ].join("\n"),
+    text: chinese ? "首次联系请先完成真人验证。任选下方一种方式即可，只需验证一次。"
+      : "Please verify once before chatting. Choose the slider or the math quiz below.",
     reply_markup: keyboard
   }, env);
   if (sent && sent.message_id) {
@@ -2313,11 +2430,12 @@ async function replayHeldMessages(userId, env, state = null) {
   // （如建话题撞上 Telegram 临时错误）整批扣留消息就永久卡死，
   // 用户却已收到「已转给管理员」的通知（2026-12-02 实测事故）。
   const doneIds = new Set();
+  let delivered = 0;
   for (const held of list) {
     if (held && held.from && held.chat) {
       // 逐条隔离：一条补转发失败不能连累后面几条一起丢。
       try {
-        await processUserMessage(held, env, { skipAck: true, state });
+        if (await processUserMessage(held, env, { skipAck: true, state })) delivered++;
         doneIds.add(held.message_id);
       } catch (e) {
         console.error("replay held message failed", userId, e && e.message);
@@ -2344,6 +2462,7 @@ async function replayHeldMessages(userId, env, state = null) {
     await hotPut(env, key, JSON.stringify(remaining), 86400);
     if (state) state.heldRaw = JSON.stringify(remaining);
   }
+  return delivered;
 }
 
 async function validateInitData(initData, botToken) {
@@ -2640,19 +2759,21 @@ async function completeVerification(userId, env, ctx, extraMsgs = [], state = nu
   }
   // 先补转发再发通知：旧顺序先通知后补发，补发失败时用户已被告知
   // 「已转给管理员」而消息实际卡死（2026-12-02 实测）。补发后仍有
-  // 残留时改用如实文案，残留会在用户下次发消息时自愈补发。
-  await replayHeldMessages(userId, env, state);
+  // 残留时提醒用户重试。
+  const delivered = await replayHeldMessages(userId, env, state);
   // 回放中触发自动封禁：封禁提醒已按静默设置处理，这里不再发
   // 「验证通过、消息已转发」的成功通知。
   const fresh = await loadUserState(env, userId);
   if (fresh ? fresh.banned : await isBanned(userId, env)) return;
   const stillHeld = state && state.heldRaw !== undefined
     ? state.heldRaw : await hotGet(env, `vhold:${userId}`);
+  const receipt = JSON.parse(await hotGet(env,"receipt") || "null");
+  const success = delivered ? (receipt?.text || "你的消息已转给管理员。") : "现在可以直接发送消息了。";
   await tg("sendMessage", {
     chat_id: Number(userId),
-    text: stillHeld
-      ? "✅ 验证通过！你的消息已收到，管理员会尽快查看。之后直接发消息即可，不用再验证。"
-      : "✅ 验证通过！你的消息已转给管理员，之后直接发消息即可，不用再验证。"
+    text: stillHeld ? "✅ 验证通过，仍有消息待转发，请稍后再发一条消息重试。"
+      : delivered && receipt?.text ? success : "✅ 验证通过！" + (receipt?.off && delivered ? "" : success)
+
   }, env);
 }
 
@@ -2719,8 +2840,17 @@ async function handleCallbackQuery(query, env, ctx) {
       }, env);
     } catch {}
   };
+  if (data.startsWith("cfg:")) {
+    if (chat?.type !== "private" || chat.id !== query.from.id || !await isGroupAdmin(query,env))
+      return answer("仅限管理员私聊操作。");
+    await answer();
+    const text = "/" + data.slice(4);
+    const [cmd,...args] = text.split(" ");
+    await privateSettings({chat,from:query.from,text},env,cmd,args.join(" "));
+    return;
+  }
   if (data.startsWith("banned:")) {
-    if (!chat || chat.id !== adminChatId(env) ||
+    if (chat?.type !== "private" || chat.id !== query.from.id ||
         !(await isGroupAdmin({ from: query.from }, env))) {
       await answer("只有管理群管理员可以查看封禁名单。");
       return;
@@ -2743,7 +2873,7 @@ async function handleCallbackQuery(query, env, ctx) {
     return;
   }
   if (data.startsWith("antispam:")) {
-    if (!chat || chat.id !== adminChatId(env) ||
+    if (chat?.type !== "private" || chat.id !== query.from.id ||
         !(await isGroupAdmin({ from: query.from }, env))) {
       await answer("只有管理群管理员可以调整拦截强度。");
       return;
@@ -2770,7 +2900,7 @@ async function handleCallbackQuery(query, env, ctx) {
     return;
   }
   if (data.startsWith("kwgroup:")) {
-    if (!chat || chat.id !== adminChatId(env) ||
+    if (chat?.type !== "private" || chat.id !== query.from.id ||
         !(await isGroupAdmin({ from: query.from }, env))) {
       await answer("只有管理群管理员可以调整屏蔽词预设。");
       return;
@@ -3114,7 +3244,7 @@ async function processUserMessage(message, env, opts = {}) {
           "🚫 用户已触发自动封禁",
           `命中关键词：${blocked}`,
           `用户 ID：${userId}`,
-          `查看原文：/banned ${userId}`
+          `私聊查看原文：/banned ${userId}`
         ].join("\n")
       }, env), state
     );
@@ -3152,7 +3282,7 @@ async function processUserMessage(message, env, opts = {}) {
             `统计窗口：${formatDuration(spam.config.windowMs)} 内发送 ${spam.count} 条`,
             `禁言时长：${spam.config.muteMs > 0 ? formatDuration(spam.config.muteMs) : "永久"}`,
             `用户 ID：${userId}`,
-            "解除：/spam_reset 用户ID"
+            "私聊解除：/spam_reset 用户ID"
           ].join("\n")
         }, env), state
       );
@@ -3211,7 +3341,7 @@ async function processUserMessage(message, env, opts = {}) {
           "⚠️ 反广告平台标记提醒（宽松档，未封禁）",
           `标记平台：${warnPlatforms.join("、") || "反广告平台"}`,
           `用户 ID：${userId}`,
-          "如确认是广告号，可 /ban 封禁；调强度发 /antispam。"
+          "如确认是广告号，可 /ban 封禁；调强度请私聊发送 /antispam。"
         ].join("\n")
       }, env);
     } catch (e) {
@@ -3222,14 +3352,18 @@ async function processUserMessage(message, env, opts = {}) {
   // 记录原消息与话题副本的对应关系，供编辑同步查找（见 handleEditedMessage）。
   await linkMessages(env, message.chat.id, message.message_id, adminId, copied?.message_id);
 
-  if (saved.isNew && !opts.skipAck) {
+  if (opts.skipAck) return true;
+  try {
+    const receipt = JSON.parse(await hotGet(env,"receipt") || "null");
+    if (receipt?.off || (!saved.isNew && !receipt?.text)) return true;
     const ack = await tg("sendMessage", {
       chat_id: message.chat.id,
-      text: "已收到你的消息，请稍候，管理员会尽快回复。"
+      text: receipt?.text || "已收到你的消息，请稍候，管理员会尽快回复。"
+
     }, env);
     // 这条提示 5 秒后自动删除，不留在用户聊天里。
     const ctx = opts.ctx;
-    if (ack && ack.message_id && ctx && typeof ctx.waitUntil === "function") {
+    if (!receipt && ack && ack.message_id && ctx && typeof ctx.waitUntil === "function") {
       ctx.waitUntil((async () => {
         try {
           await new Promise(resolve => setTimeout(resolve, 5000));
@@ -3243,7 +3377,8 @@ async function processUserMessage(message, env, opts = {}) {
         }
       })());
     }
-  }
+  } catch { console.warn("Receipt unavailable after forwarding"); }
+  return true;
 }
 
 async function handleMessage(message, env, ctx) {
@@ -3262,35 +3397,20 @@ async function handleMessage(message, env, ctx) {
 
   const userId = String(message.from.id);
 
-  // 私聊 /start 返回说明。/help 已去掉，不再是用户指令。
-  if (message.text) {
-    const privateCommand = message.text.trim().split(/\s+/)[0].split("@")[0].toLowerCase();
-    if (privateCommand === "/start") {
-      // 未验证用户发 /start：直接给验证提示（验证一次，之后免验证）。
-      const state = await loadUserState(env, userId);
-      if (!(await isVerified(userId, env, state))) {
-        await sendVerifyPrompt(message, env, true);
-        return;
-      }
-      await tg("sendMessage", {
-        chat_id: message.chat.id,
-        text: USER_HELP_TEXT
-      }, env);
+  const [token,...args] = (message.text || "").trim().split(/\s+/);
+  const cmd = token.split("@")[0].toLowerCase();
+  if (cmd === "/start") {
+    try { await deliverGreeting(env,message.chat.id,message.from.language_code); }
+    catch { console.warn("Welcome unavailable"); }
+    if (await isGroupAdmin(message,env)) {
+      await privateSettings(message,env,"/settings","");
       return;
     }
-    // /help 已去掉：用户发来就静默丢弃，不回复也不转发给管理员。
-    if (privateCommand === "/help") {
-      return;
-    }
-    // 管理命令不向普通用户开放：不执行、不转发到管理群话题，只回用户说明。
-    if (ADMIN_COMMAND_NAMES.has(privateCommand)) {
-      await tg("sendMessage", {
-        chat_id: message.chat.id,
-        text: USER_HELP_TEXT
-      }, env);
-      return;
-    }
+    const state = await loadUserState(env,userId);
+    if (!await isVerified(userId,env,state)) await sendVerifyPrompt(message,env,true);
+    return;
   }
+  if (await privateSettings(message,env,cmd,args.join(" "))) return;
 
   // 一次查询拿到用户全部状态，后续判定与转发全程传递，
   // 不再逐项读 KV（无 D1 时 state 为 null，走原 KV 判定）。
@@ -3504,8 +3624,8 @@ async function handleAdminMessage(message, env) {
 }
 
 async function handleAdminCommand(message, text, env) {
-  const chatId = adminChatId(env);
-  const threadId = message.message_thread_id || null;
+  const chatId = message.chat.id;
+  const threadId = chatId === adminChatId(env) ? message.message_thread_id || null : null;
   const parts = text.trim().split(/\s+/);
   const command = parts[0].split("@")[0].toLowerCase();
   const arg = parts.slice(1).join(" ");
@@ -3535,6 +3655,11 @@ async function handleAdminCommand(message, text, env) {
   }
 
   // 没有的指令统一这样回，不转发给用户。
+  const groupOnly = command === "/ban" || command === "/unban";
+  if ((chatId === adminChatId(env)) !== groupOnly) {
+    await reply(groupOnly ? "请在管理群中操作。" : "设置已移至私聊，请私聊机器人发送 /settings。");
+    return true;
+  }
   if (!knownCommands.has(command)) {
     await reply("没这个指令，点左下角菜单或发 /help 查看全部指令。");
     return true;
@@ -3559,7 +3684,7 @@ async function handleAdminCommand(message, text, env) {
     const result = await registerCommands(env);
     await ensureWebhook(env);
     await reply(
-      `✅ 命令菜单已刷新\n管理员菜单（${result.adminCommands} 个命令）仅管理群管理员可见；\n普通用户只显示 /start。`
+      `✅ 命令菜单已刷新\n管理员私聊 /settings 可打开管理菜单；\n普通用户只显示 /start。`
     );
     return true;
   }
