@@ -244,18 +244,15 @@ function tr(code,key) {
 async function template(env,kind,code,editing=false) {
   const legacy = kind==="ack" ? JSON.parse(await hotGet(env,"receipt") || "null") : null;
   if (legacy?.off && !editing) return legacy;
-  const keys=localeKeys(code);
+  const keys = localeKeys(code || "en");
+  // Simplified and traditional Chinese have independent built-in templates.
+  if (keys.includes("zh-hant") && keys.includes("zh")) keys.splice(keys.indexOf("zh"),1);
   for (const k of keys) {
     const raw=await hotGet(env,kind+":"+k);
     if (raw) return JSON.parse(raw);
   }
   if (legacy?.text && keys.includes("zh") && !keys.includes("zh-hant")) return legacy;
-  // Use the English template with its original Telegram entities and media.
-  if (!keys.includes("en")) {
-    const english=await hotGet(env,kind+":en");
-    if (english) return JSON.parse(english);
-  }
-  const language = ["ack","blocked","verified"].includes(kind) ? "en" : uiLanguage(code);
+  const language = uiLanguage(code);
   if (kind==="welcome") return {text:WELCOME[language]};
   return {text:kind==="returning" ? RETURNING[language] : tr(language,kind),builtin:true};
 }
@@ -302,12 +299,19 @@ async function showVerified(env,id,code,original) {
   }
   return sendRich(env,id,item);
 }
+async function receiptSeconds(env) {
+  const raw = await hotGet(env,"ack_seconds");
+  if (raw == null) return null;
+  const seconds = Number(raw);
+  return Number.isInteger(seconds) && seconds>=0 && seconds<=25 ? seconds : null;
+}
 async function sendReceipt(env,id,code,first=false,ctx) {
   const item = await template(env,"ack",code);
   if (item.off || (item.builtin && !first)) return;
   const sent = await sendRich(env,id,item);
-  if (item.builtin && sent?.message_id && ctx?.waitUntil) {
-    ctx.waitUntil(new Promise(r=>setTimeout(r,5000)).then(()=>tg("deleteMessage",{
+  const seconds = await receiptSeconds(env) ?? (item.builtin ? 5 : 0);
+  if (seconds && sent?.message_id && ctx?.waitUntil) {
+    ctx.waitUntil(new Promise(r=>setTimeout(r,seconds*1000)).then(()=>tg("deleteMessage",{
       chat_id:Number(id),message_id:sent.message_id
     },env)).catch(()=>{}));
   }
@@ -329,84 +333,181 @@ const PANEL = [
   [{text:"屏蔽词",callback_data:"cfg:words"},{text:"封禁名单",callback_data:"cfg:banned"}],
   [{text:"全部管理命令",callback_data:"cfg:help"}]
 ];
-async function privateSettings(message, env, cmd, arg, authorized=false) {
-  const id = message.from.id;
-  const say = (text, markup) => tg("sendMessage",{chat_id:id,text,reply_markup:markup},env);
-  const prompt = message.reply_to_message;
-  const editing = prompt?.from?.is_bot && prompt.text?.startsWith("⚙️ 编辑");
-  const setting = Object.hasOwn(LABEL,cmd.slice(1)) && cmd.startsWith("/");
-  if (!editing && !setting && !["/settings","/help"].includes(cmd) && !ADMIN_COMMAND_NAMES.has(cmd)) return false;
-  if (!authorized && !(await isGroupAdmin(message,env))) return true;
-  if (editing && !setting && cmd !== "/settings") {
-    const key = "edit:"+id+":"+prompt.message_id;
-    const target = await hotGet(env,key);
-    if (!target) return say("编辑已结束，请重新打开 /settings。");
-    if (cmd === "/cancel") { await hotDelete(env,key); return say("已取消。"); }
-    const photo = message.photo?.at(-1)?.file_id;
-    if (message.media_group_id || (!message.text && !(photo && /^(welcome|returning):/.test(target))))
-      return say("请回复原提示。欢迎语可用单张图片，其他回执请发送文字。");
-    if (target.startsWith("verified:") && message.text.length>1024)
-      return say("内容过长，请缩短到 1024 字符以内，重新回复原提示。");
-    const value = photo ? {photo,caption:message.caption || "",caption_entities:message.caption_entities} :
-      {text:message.text,entities:message.entities};
-    if (!await hotPut(env,target,JSON.stringify(value))) return say("保存失败，请重试。");
-    await hotDelete(env,key);
-    await say("已保存。下方是预览。");
-    await sendRich(env,id,value);
-    if (target.startsWith("ack:") && JSON.parse(await hotGet(env,"receipt")||"null")?.off)
-      await say("回执当前已关闭，发送 /ack reset 启用。");
-    return true;
+function settingButton(text, route) {
+  return { text, callback_data: "cfg:" + route };
+}
+function settingsBack(markup, parent = "settings") {
+  return {inline_keyboard: [
+    ...(markup?.inline_keyboard || []),
+    [settingButton("‹ 返回上一级", parent)]
+  ]};
+}
+async function settingsCard(env, id, messageId, text, markup, entities) {
+  const body = {chat_id:id, text, entities, reply_markup:markup};
+  if (messageId) {
+    try {
+      await richCall("editMessageText",{...body,message_id:messageId},env);
+      return {message_id:messageId};
+    } catch(e) {
+      if (!/not found|can't be edited|no text|too long/i.test(e.message)) throw e;
+    }
   }
-  if (cmd === "/settings") {
-    await tg("setMyCommands",{commands:PRIVATE_COMMANDS,scope:{type:"chat",chat_id:id}},env).catch(()=>{});
-    return say("⚙️ 机器人设置\n仅管理群管理员可用。封禁和解封请在管理群操作。",{inline_keyboard:PANEL});
-  }
-  if (setting) {
-    const kind = cmd.slice(1);
-    const [selected,action] = locale(arg).split(/\s+/);
-    const lang = selected==="default" ? "en" : selected;
-    if (kind === "ack" && ["off","reset"].includes(lang)) {
-      if (lang === "off") return say(await hotPut(env,"receipt",'{"off":true}') ? "已关闭全部转发回执，/ack reset 重新开启。" : "保存失败。");
-      await hotDelete(env,"receipt");
-      return say("已开启转发回执，保留各语言模板。恢复单个语言请用 /ack zh reset。");
-    }
-    if (!/^(default|[a-z]{2,3}(-[a-z0-9]{2,8})*)$/.test(lang)) {
-      const buttons = Object.keys(UI).map((k,i)=>({
-        text:k==="en" ? "English · 默认" : LANGUAGE_NAMES[i],callback_data:"cfg:"+kind+" "+k
-      }));
-      const rows = [];
-      while (buttons.length) rows.push(buttons.splice(0,2));
-      return say(LABEL[kind]+" · 选择语言\n未单独配置时优先使用英文模板。\n也可发送 "+cmd+" it 添加其他语言。\n预览 "+cmd+" zh preview\n恢复 "+cmd+" zh reset"+
-        (kind==="ack" ? "\n全部关闭 /ack off · 重新开启 /ack reset" : ""),{inline_keyboard:rows});
-    }
-    const target = kind+":"+lang;
-    if (action === "reset") {
-      await hotDelete(env,target);
-      if (kind==="ack" && lang==="zh" && JSON.parse(await hotGet(env,"receipt")||"null")?.text)
-        await hotDelete(env,"receipt");
-      return say("已恢复默认设置。");
-    }
-    if (action === "preview") {
-      const item = await template(env,kind,lang);
-      if (item.off) return say("回执已关闭，用 /ack reset 开启。");
-      await sendRich(env,id,item);
-      return true;
-    }
-    const hint = ["welcome","returning"].includes(kind) ? "文字或单张图片（可带说明）" : "文字，可包含大会员表情和格式";
-    const current = await template(env,kind,lang,true);
-    await say("当前内容 · "+LABEL[kind]+" ("+lang+")");
-    await sendRich(env,id,current);
-    const sent = await say("⚙️ 编辑"+LABEL[kind]+" ("+lang+")\n请回复此消息，发送"+hint+"。"+
-      (kind==="verified" ? "\n将替换原欢迎语正文或图片说明，最多 1024 个字符。" : "")+
-      "\n10 分钟内有效。取消请回复 /cancel。",{force_reply:true});
-    if (!await hotPut(env,"edit:"+id+":"+sent.message_id,target,600)) await say("编辑暂不可用，请重试。");
-    return true;
-  }
-  await handleAdminCommand(message,message.text,env);
-  return true;
+  return richCall("sendMessage",body,env);
 }
 
+async function receiptPanel(env, say, action) {
+  const seconds = await receiptSeconds(env);
+  const enabled = !JSON.parse(await hotGet(env,"receipt") || "null")?.off;
+  const rows = [
+    [settingButton(enabled ? "关闭回执" : "开启回执",enabled ? "ack off" : "ack reset")],
+    [settingButton("⏱ 自动删除 · " + (seconds===null ? "默认" : seconds ? seconds+" 秒" : "保留"), "ack timer")]
+  ];
+  if (action==="timer" || action==="custom") {
+    const times = [0,3,5,10,20].map(n=>settingButton((n===seconds?"✅ ":"")+(n?n+" 秒":"保留"),"ack timer "+n));
+    return say("⏱ 转发回执 · 自动删除\n\n所有语言共用。\n默认首次提示 5 秒后删除，自定义回执默认保留。\n选择「保留」可让回执一直显示。",settingsBack({
+      inline_keyboard:[times.slice(0,3),times.slice(3).concat(settingButton("自定义秒数","ack custom"))]
+    },"ack"));
+  }
+  return rows;
+}
 
+async function configuredLanguages(env,kind) {
+  const tags = new Set();
+  if (env.BOT_DB && await d1Available(env)) {
+    const rows = await env.BOT_DB.prepare(
+      "SELECT key FROM hot_kv WHERE key LIKE ? AND (expires_at IS NULL OR expires_at > ?)"
+    ).bind(kind+":%",Date.now()).all();
+    for (const row of rows.results) {
+      const tag = row.key.slice(kind.length+1);
+      if (/^[a-z]{2,3}(-[a-z0-9]{2,8})*$/.test(tag)) tags.add(tag);
+    }
+  } else {
+    for (const code of Object.keys(UI)) if (await hotGet(env,kind+":"+code)) tags.add(code);
+  }
+  if (kind==="ack" && JSON.parse(await hotGet(env,"receipt")||"null")?.text) tags.add("zh");
+  return tags;
+}
+
+async function privateSettings(message, env, cmd, arg, authorized=false) {
+  const id = message.from.id;
+  const card = message.settingsCardId;
+  const say = (text, markup, entities) => settingsCard(env,id,card,text,markup,entities);
+  const prompt = message.reply_to_message;
+  const legacyEdit = prompt?.from?.is_bot && prompt.text?.startsWith("⚙️ 编辑");
+  const setting = cmd.startsWith("/") && Object.hasOwn(LABEL,cmd.slice(1));
+  if (!authorized && !legacyEdit && !setting && !["/settings","/help"].includes(cmd) && !ADMIN_COMMAND_NAMES.has(cmd)) return false;
+  if (!authorized && !await isGroupAdmin(message,env)) return true;
+  const key = "settings_input:"+id;
+  if (legacyEdit || (!card && (!cmd.startsWith("/") || cmd==="/cancel"))) {
+    const previous = legacyEdit ? await hotGet(env,"edit:"+id+":"+prompt.message_id) : null;
+    const session = previous ? {target:previous} : JSON.parse(await hotGet(env,key) || "null");
+    if (session && (!prompt || previous || prompt.message_id===session.card)) {
+      const {target} = session;
+      const [kind,lang] = target.split(":");
+      const back = settingsBack(null, target==="timer" ? "ack timer" : kind+" "+lang+" view");
+      const report = text => settingsCard(env,id,session.card,text,back);
+      if (cmd!=="/cancel") {
+        if (target==="timer") {
+          if (!/^([1-9]|1[0-9]|2[0-5])$/.test(message.text?.trim() || ""))
+            return report("请输入 1 到 25 之间的整数秒数。");
+          if (!await hotPut(env,"ack_seconds",message.text.trim())) return report("保存失败，请重试。");
+        } else {
+          const photo = message.photo?.at(-1)?.file_id;
+          if (message.media_group_id || (!message.text && !(photo && ["welcome","returning"].includes(kind))))
+            return report("请发送文字。欢迎语还可以发送一张带说明的图片。");
+          if (kind==="verified" && message.text.length>1024) return report("请缩短到 1024 字符以内再发送。");
+          const item = photo ? {photo,caption:message.caption || "",caption_entities:message.caption_entities}
+            : {text:message.text,entities:message.entities};
+          if (!await hotPut(env,target,JSON.stringify(item))) return report("保存失败，请重试。");
+        }
+      }
+      await hotDelete(env,previous ? "edit:"+id+":"+prompt.message_id : key);
+      const route = target==="timer" ? "/ack" : "/"+kind;
+      return privateSettings({...message,reply_to_message:null,settingsCardId:session.card,
+        notice:cmd==="/cancel" ? "已取消" : "已保存"},env,route,target==="timer"?"timer":lang+" view",true);
+    }
+    if (legacyEdit) return say("编辑已结束。",settingsBack());
+  }
+  if (await hotGet(env,key)) await hotDelete(env,key);
+  if (cmd==="/settings") {
+    if (!card) await tg("setMyCommands",{commands:PRIVATE_COMMANDS,scope:{type:"chat",chat_id:id}},env).catch(()=>{});
+    return say("⚙️ 机器人设置\n\n选择要修改的内容。欢迎语、验证和回执可按语言单独设置。\n封禁和解封请在管理群操作。",{inline_keyboard:PANEL});
+  }
+  if (!setting) {
+    if (!ADMIN_COMMAND_NAMES.has(cmd) && cmd!=="/help") return false;
+    await handleAdminCommand(message,message.text,env);
+    return true;
+  }
+  const kind=cmd.slice(1);
+  const [selected,action] = locale(arg).split(/\s+/);
+  const lang = selected==="default" ? "en" : selected;
+  const notice = message.notice ? message.notice+"\n\n" : "";
+  const input = async (target,body,back,entities) => {
+    const sent = await say(body,settingsBack(null,back),entities);
+    if (!await hotPut(env,key,JSON.stringify({target,card:sent.message_id}),600))
+      return settingsCard(env,id,sent.message_id,"编辑暂不可用，请重试。",settingsBack(null,back));
+    return true;
+  };
+  if (kind==="ack") {
+    if (lang==="custom") return input("timer","⏱ 自定义删除时间\n\n直接发送 1–25 之间的整数，单位为秒。","ack timer");
+    if (lang==="timer") {
+      if (action!==undefined) {
+        if (!/^(0|[1-9]|1[0-9]|2[0-5])$/.test(action) || !await hotPut(env,"ack_seconds",action))
+          return say("秒数无效或保存失败。",settingsBack(null,"ack timer"));
+      }
+      return receiptPanel(env,(t,m)=>say(notice+t,m),"timer");
+    }
+    if (["off","reset"].includes(lang)) {
+      const legacy=JSON.parse(await hotGet(env,"receipt") || "{}");
+      legacy.off=lang==="off";
+      if (!await hotPut(env,"receipt",JSON.stringify(legacy))) return say("保存失败。",settingsBack(null,"ack"));
+      return privateSettings({...message,notice:legacy.off?"回执已关闭":"回执已开启"},env,cmd,"",true);
+    }
+  }
+  if (!/^[a-z]{2,3}(-[a-z0-9]{2,8})*$/.test(lang) || lang.length>30) {
+    const saved=await configuredLanguages(env,kind);
+    const languages=[...new Set([...Object.keys(UI),...saved])];
+    const buttons=languages.map(k=>{
+      const name=LANGUAGE_NAMES[Object.keys(UI).indexOf(k)] || k;
+      return settingButton((saved.has(k)?"✅ ":"")+name,kind+" "+k+" view");
+    });
+    const rows = kind==="ack" ? await receiptPanel(env,say) : [];
+    while (buttons.length) rows.push(buttons.splice(0,2));
+    return say(notice+LABEL[kind]+" · 选择语言\n\n✅ 表示已自定义。未设置时使用该语言内置文案。\n添加其他语言可发送 "+cmd+" it。",settingsBack({inline_keyboard:rows}));
+  }
+  const target=kind+":"+lang;
+  const parent=kind+" "+lang+" view";
+  if (action==="reset" || action==="delete") {
+    await hotDelete(env,target);
+    if (target==="ack:zh") {
+      const legacy=JSON.parse(await hotGet(env,"receipt")||"null");
+      if (legacy?.text) await hotPut(env,"receipt",JSON.stringify({off:!!legacy.off}));
+    }
+    if (await hotGet(env,target)) return say("删除失败，请重试。",settingsBack(null,parent));
+    return privateSettings({...message,notice:"已恢复 "+lang+" 默认内容"},env,cmd,"",true);
+  }
+  if (action==="confirm") return say("删除 "+LABEL[kind]+" ("+lang+") 的自定义内容？\n删除后将使用内置文案。",settingsBack({
+    inline_keyboard:[[settingButton("确认删除",kind+" "+lang+" delete")]]
+  },parent));
+  const item=await template(env,kind,lang,true);
+  const saved=!!await hotGet(env,target) || (target==="ack:zh" && JSON.parse(await hotGet(env,"receipt")||"null")?.text);
+  const title=notice+LABEL[kind]+" · "+lang+"  "+(saved?"✅ 已自定义":"内置默认");
+  const buttons=[[settingButton("✏️ 修改内容",kind+" "+lang+" edit")]];
+  if (saved) buttons.push([settingButton("删除此语言应答语",kind+" "+lang+" confirm")]);
+  const view=action==="view" || action==="preview";
+  const instruction=["welcome","returning"].includes(kind) ? "直接发送文字或单张图片，可带说明。" : "直接发送文字，可含大会员表情。";
+  const header=title+(view?"":"\n\n"+instruction+"10 分钟内有效。"+(kind==="verified"?"最多 1024 个字符。":""))+"\n\n当前内容\n";
+  const original=item.text || item.caption || (item.photo?"（图片无说明）":"");
+  let body=header+original;
+  let entities=(item.entities || item.caption_entities || []).map(e=>({...e,offset:e.offset+header.length}));
+  if (body.length>4096 || (item.photo && action!=="edit")) {
+    await sendRich(env,id,item);
+    body=header+"原内容已单独显示。";
+    entities=[];
+  }
+  if (!view) return input(target,body,parent,entities);
+  return say(body,settingsBack({inline_keyboard:buttons},kind),entities);
+}
 async function ensureMenuRegistered(env) {
   try {
     const current = await env.BOT_DATA.get("menu_version");
@@ -478,7 +579,7 @@ export default {
     if (request.method === "GET" && url.pathname === "/debug") {
       return Response.json({
         worker: "telegram-two-way-bot",
-        version: "private-settings-v4",
+        version: "localized-settings-v5",
         hasBotToken: Boolean(env.BOT_TOKEN),
         hasAdminChatId: Boolean(env.ADMIN_CHAT_ID),
         hasWebhookSecret: Boolean(env.WEBHOOK_SECRET),
@@ -3028,7 +3129,8 @@ async function handleCallbackQuery(query, env, ctx) {
     await answer();
     const text = "/" + data.slice(4);
     const [cmd,...args] = text.split(" ");
-    await privateSettings({chat,from:query.from,text},env,cmd,args.join(" "));
+    if (cmd==="/start" || (!Object.hasOwn(LABEL,cmd.slice(1)) && !ADMIN_COMMAND_NAMES.has(cmd) && !["/settings","/help"].includes(cmd))) return;
+    await privateSettings({chat,from:query.from,text,settingsCardId:messageId},env,cmd,args.join(" "),true);
     return;
   }
   if (data.startsWith("banned:")) {
@@ -3046,7 +3148,7 @@ async function handleCallbackQuery(query, env, ctx) {
           chat_id: chat.id,
           message_id: messageId,
           text: listed.text,
-          ...(listed.replyMarkup ? { reply_markup: listed.replyMarkup } : {})
+          reply_markup:settingsBack(listed.replyMarkup)
         }, env);
       } catch (e) {
         console.error("banned list page edit failed:", e?.message || String(e));
@@ -3073,7 +3175,7 @@ async function handleCallbackQuery(query, env, ctx) {
       try {
         await tg("editMessageText", {
           chat_id: chat.id, message_id: messageId,
-          text: panel.text, reply_markup: panel.replyMarkup
+          text: panel.text, reply_markup: settingsBack(panel.replyMarkup)
         }, env);
       } catch (e) {
         console.error("antispam panel edit failed:", e?.message || String(e));
@@ -3114,7 +3216,7 @@ async function handleCallbackQuery(query, env, ctx) {
       try {
         await tg("editMessageText", {
           chat_id: chat.id, message_id: messageId,
-          text: panel.text, reply_markup: panel.replyMarkup
+          text: panel.text, reply_markup: settingsBack(panel.replyMarkup)
         }, env);
       } catch (e) {
         console.error("kwgroup panel edit failed:", e?.message || String(e));
@@ -3823,6 +3925,18 @@ async function handleAdminCommand(message, text, env) {
   ]);
 
   const reply = async (value, replyMarkup) => {
+    if (chatId!==adminChatId(env)) {
+      const rows = [];
+      if (["/filter_on","/filter_off","/words"].includes(command)) {
+        rows.push([settingButton("开启过滤","filter_on"),settingButton("关闭过滤","filter_off")]);
+      }
+      if (["/stats","/spam_on","/spam_off","/silent_ban_on","/silent_ban_off"].includes(command)) {
+        rows.push([settingButton("开启刷屏禁言","spam_on"),settingButton("关闭刷屏禁言","spam_off")],
+          [settingButton("开启静默封禁","silent_ban_on"),settingButton("关闭静默封禁","silent_ban_off")]);
+      }
+      const parent = command.startsWith("/filter_") ? "words" : /^\/(spam_|silent_)/.test(command) ? "stats" : "settings";
+      return settingsCard(env,chatId,message.settingsCardId,value,settingsBack(replyMarkup || {inline_keyboard:rows},parent));
+    }
     const body = { chat_id: chatId, text: value };
     // General 中有些客户端会传入 thread_id；有值就回复到原话题，没有则发到群主聊天区。
     if (threadId) body.message_thread_id = threadId;
