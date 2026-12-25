@@ -1,10 +1,6 @@
 # TG Two-Way Bot — Fork 一键同步部署配置
 # 作者：TG @ziixiix（https://t.me/ziixiix）
 #
-# 用法：Fork 本仓库后，把下面三处占位值改成你自己的，
-# 再到 Cloudflare Workers 里连接你 Fork 的仓库开启自动构建。
-# 之后上游更新时，在 GitHub 点 Sync fork 就会自动重新部署。
-#
 # 密钥不要写进这个文件：BOT_TOKEN、WEBHOOK_SECRET、
 # CAS_API_KEY（可选）在 Cloudflare 后台 Worker 的
 # Settings → Variables 里以 Secret 形式添加，同步部署不会覆盖它们。
@@ -14,15 +10,14 @@ main = "worker.js"
 compatibility_date = "2026-11-16"
 workers_dev = true
 
-[vars]
-# 管理群 chat_id（-100 开头），改成你自己的
-ADMIN_CHAT_ID = "-100xxxxxxxxxx"
+# ADMIN_CHAT_ID 由 Cloudflare 后台配置，同步部署时保留。
+keep_vars = true
 
 # KV 命名空间：先在 Cloudflare 后台 Workers & Pages → KV 创建，
 # 把命名空间 ID 填到 id 里（绑定名必须是 BOT_DATA）
 [[kv_namespaces]]
 binding = "BOT_DATA"
-id = "在这里填你的 KV 命名空间 ID"
+id = "560b2588bbff4407abe325c7859c43c7"
 
 # D1 数据库（必填）：在后台 Workers & Pages → D1 创建后，
 # 把 database_name 和 database_id 改成你的（绑定名必须是 BOT_DB）。
@@ -31,4 +26,5 @@ id = "在这里填你的 KV 命名空间 ID"
 [[d1_databases]]
 binding = "BOT_DB"
 database_name = "tgbot-antispam"
-database_id = "在这里填你的 D1 数据库 ID"
+database_id = "63778fd7-8a4b-448a-b9c9-a7b62e190afe"
+
