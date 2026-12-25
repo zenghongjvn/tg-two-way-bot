@@ -103,6 +103,7 @@ const ADMIN_HELP_TEXT = [
   "/settings - 打开设置",
   "/welcome 语言代码 - 编辑欢迎语",
   "/ack - 设置转发成功回执",
+  "/returning - 已验证用户再次启动时的欢迎语",
   "/verify - 验证提示",
   "/verified - 验证成功后的正文",
   "/blocked - 封禁回执",
@@ -226,7 +227,20 @@ const UI = {
   "vi": ["Kéo thanh trượt","Tính toán","Chọn cách xác minh.","Đã chuyển tin nhắn. Chúng tôi sẽ sớm trả lời.","Đã xác minh. Bạn có thể nhắn tin.","Bạn đã bị chặn. Tin nhắn sẽ không được chuyển. Bạn có thể khiếu nại một lần.","Xin bỏ chặn","Hoàn thành xác minh bằng thanh trượt.","Gửi lý do trong một tin nhắn.","Đã gửi yêu cầu. Vui lòng chờ xét duyệt.","Yêu cầu bị từ chối. Bạn vẫn bị chặn.","Đã bỏ chặn.","Chưa đúng. Hãy thử lại.","Thử lại sau một phút.","Đã hết hạn. Hãy xác minh lại.","Tin nhắn đang chờ chuyển. Hãy thử lại sau.","Đã xác minh."]
 };
 const FIELDS = "slide quiz verify ack verified blocked appeal challenge explain pending rejected approved wrong wait expired retry done".split(" ");
-const LABEL = {welcome:"欢迎语",ack:"转发回执",verified:"验证成功",blocked:"封禁回执",verify:"验证提示"};
+const RETURNING = {
+  zh:"👋 欢迎回来！你已通过验证，可以直接发送消息。","zh-hant":"👋 歡迎回來！你已通過驗證，可以直接傳送訊息。",
+  en:"👋 Welcome back! You’re verified and can send messages directly.",
+  ja:"👋 おかえりなさい！認証済みです。そのままメッセージをお送りください。",
+  ko:"👋 다시 오신 것을 환영합니다! 인증이 완료되어 바로 메시지를 보낼 수 있습니다.",
+  ru:"👋 С возвращением! Вы уже прошли проверку и можете сразу написать.",
+  es:"👋 ¡Hola de nuevo! Ya puedes enviar mensajes sin verificarte otra vez.",
+  fr:"👋 Bon retour ! Vous pouvez écrire sans nouvelle vérification.",
+  de:"👋 Willkommen zurück! Du bist bereits bestätigt und kannst direkt schreiben.",
+  pt:"👋 Que bom ter você de volta! Pode enviar mensagens sem nova verificação.",
+  ar:"👋 أهلًا بعودتك! تم التحقق من حسابك ويمكنك إرسال الرسائل مباشرة.",
+  vi:"👋 Chào mừng bạn quay lại! Bạn đã xác minh và có thể nhắn tin ngay."
+};
+const LABEL = {returning:"已验证欢迎语",welcome:"首次欢迎语",ack:"转发回执",verified:"验证成功",blocked:"封禁回执",verify:"验证提示"};
 const LANGUAGE_NAMES = ["简体中文","繁體中文","English","日本語","한국어","Русский","Español","Français","Deutsch","Português","العربية","Tiếng Việt"];
 function uiLanguage(code) {
   return localeKeys(code).find(k=>Object.hasOwn(UI,k)) || "en";
@@ -248,7 +262,7 @@ async function template(env,kind,code) {
     const raw = await hotGet(env,kind+":default");
     if (raw) return JSON.parse(raw);
   }
-  return {text:tr(code,kind),builtin:true};
+  return {text:kind==="returning" ? RETURNING[uiLanguage(code)] : tr(code,kind),builtin:true};
 }
 async function richCall(method,body,env) {
   try { return await tg(method,body,env); }
@@ -313,9 +327,10 @@ async function notifyBan(env,id,code) {
 }
 
 const PANEL = [
-  [{text:"👋 欢迎语",callback_data:"cfg:welcome"},{text:"💬 转发回执",callback_data:"cfg:ack"}],
+  [{text:"👋 首次欢迎语",callback_data:"cfg:welcome"},{text:"👋 已验证欢迎语",callback_data:"cfg:returning"}],
+  [{text:"🧩 验证提示",callback_data:"cfg:verify"},{text:"💬 转发回执",callback_data:"cfg:ack"}],
   [{text:"✅ 验证成功",callback_data:"cfg:verified"},{text:"🚫 封禁回执",callback_data:"cfg:blocked"}],
-  [{text:"🧩 验证提示",callback_data:"cfg:verify"},{text:"📊 统计",callback_data:"cfg:stats"},{text:"🛡 反广告",callback_data:"cfg:antispam"}],
+  [{text:"📊 统计",callback_data:"cfg:stats"},{text:"🛡 反广告",callback_data:"cfg:antispam"}],
   [{text:"屏蔽词",callback_data:"cfg:words"},{text:"封禁名单",callback_data:"cfg:banned"}],
   [{text:"全部管理命令",callback_data:"cfg:help"}]
 ];
@@ -333,7 +348,7 @@ async function privateSettings(message, env, cmd, arg) {
     if (!target) return say("编辑已结束，请重新打开 /settings。");
     if (cmd === "/cancel") { await hotDelete(env,key); return say("已取消。"); }
     const photo = message.photo?.at(-1)?.file_id;
-    if (message.media_group_id || (!message.text && !(photo && target.startsWith("welcome:"))))
+    if (message.media_group_id || (!message.text && !(photo && /^(welcome|returning):/.test(target))))
       return say("请回复原提示。欢迎语可用单张图片，其他回执请发送文字。");
     if (target.startsWith("verified:") && message.text.length>1024)
       return say("内容过长，请缩短到 1024 字符以内，重新回复原提示。");
@@ -381,7 +396,7 @@ async function privateSettings(message, env, cmd, arg) {
       await sendRich(env,id,item);
       return true;
     }
-    const hint = kind==="welcome" ? "文字或单张图片（可带说明）" : "文字，可包含大会员表情和格式";
+    const hint = ["welcome","returning"].includes(kind) ? "文字或单张图片（可带说明）" : "文字，可包含大会员表情和格式";
     const sent = await say("⚙️ 编辑"+LABEL[kind]+" ("+lang+")\n请回复此消息，发送"+hint+"。"+
       (kind==="verified" ? "\n将替换原欢迎语正文或图片说明，最多 1024 个字符。" : "")+
       "\n10 分钟内有效。取消请回复 /cancel。",{force_reply:true});
@@ -429,16 +444,16 @@ async function ensureWebhook(env) {
   try {
     const info = await tg("getWebhookInfo", {}, env);
     const allowed = info?.allowed_updates;
-    // allowed_updates 不存在 = Telegram 推送全部类型，无需处理。
-    if (!info?.url || !Array.isArray(allowed) ||
-        (allowed.includes("edited_message") && allowed.includes("message_reaction"))) return;
+    if (!info?.url) return false;
+    const required = ["message","edited_message","callback_query","message_reaction","my_chat_member"];
+    if (Array.isArray(allowed) && required.every(k=>allowed.includes(k))) return true;
     await tg("setWebhook", {
       url: info.url,
       secret_token: env.WEBHOOK_SECRET,
-      allowed_updates: ["message", "edited_message", "callback_query", "message_reaction"],
+      allowed_updates: [...new Set([...(allowed || []),...required])],
       drop_pending_updates: false
     }, env);
-    console.log("Webhook allowed_updates fixed: edited_message/message_reaction added");
+    return true;
   } catch (error) {
     console.error("ensureWebhook failed:", error?.message || String(error));
   }
@@ -464,6 +479,7 @@ export default {
     if (request.method === "GET" && url.pathname === "/debug") {
       return Response.json({
         worker: "telegram-two-way-bot",
+        version: "start-cards-v3",
         hasBotToken: Boolean(env.BOT_TOKEN),
         hasAdminChatId: Boolean(env.ADMIN_CHAT_ID),
         hasWebhookSecret: Boolean(env.WEBHOOK_SECRET),
@@ -534,8 +550,7 @@ export default {
     }
 
     if (!webhookEnsured) {
-      webhookEnsured = true;
-      await ensureWebhook(env);
+      webhookEnsured = await ensureWebhook(env);
       await ensureMenuRegistered(env);
       await ensureDefaultWords(env);
     }
@@ -561,6 +576,7 @@ export default {
     }
 
     try {
+      if (update.my_chat_member) await handlePrivateBlock(update.my_chat_member,env);
       if (update.message) {
         await handleMessage(update.message, env, ctx);
       }
@@ -1114,7 +1130,40 @@ function profileButton(userId) {
   };
 }
 
-async function getTopicForUser(userId, user, env, state = null) {
+async function getTopicForUser(userId,user,env,state=null) {
+  if (state?.topicThreadId) return Number(state.topicThreadId);
+  if (!env.BOT_DB || !await d1Available(env)) return createUserTopic(userId,user,env,state);
+  // Two starts, or a start and a first message, can arrive concurrently.
+  const key = "topic_create:"+userId;
+  const owner = crypto.randomUUID();
+  for (let n=0;n<24;n++) {
+    const now=Date.now();
+    const result=await env.BOT_DB.prepare(
+      "INSERT INTO hot_kv (key,value,expires_at) VALUES (?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, expires_at=excluded.expires_at WHERE hot_kv.expires_at <= ?"
+    ).bind(key,owner,now+15000,now).run();
+    if (result.meta.changes) {
+      try {
+        const fresh=await loadUserState(env,userId);
+        if (fresh?.topicThreadId) {
+          if (state) state.topicThreadId=fresh.topicThreadId;
+          return Number(fresh.topicThreadId);
+        }
+        return await createUserTopic(userId,user,env,state||fresh);
+      } finally {
+        await env.BOT_DB.prepare("DELETE FROM hot_kv WHERE key=? AND value=?").bind(key,owner).run().catch(()=>{});
+      }
+    }
+    await new Promise(resolve=>setTimeout(resolve,250));
+    const found=(await loadUserState(env,userId))?.topicThreadId;
+    if (found) {
+      if (state) state.topicThreadId=found;
+      return Number(found);
+    }
+  }
+  throw new Error("Topic creation still pending");
+}
+
+async function createUserTopic(userId, user, env, state = null) {
   if (state?.topicThreadId) return Number(state.topicThreadId);
   if (!state) {
     state = await loadUserState(env, userId);
@@ -3461,11 +3510,40 @@ async function processUserMessage(message, env, opts = {}) {
   // 记录原消息与话题副本的对应关系，供编辑同步查找（见 handleEditedMessage）。
   await linkMessages(env, message.chat.id, message.message_id, adminId, copied?.message_id);
 
-  if (opts.skipAck) return true;
   try {
-    await sendReceipt(env,userId,message.from.language_code,saved.isNew,opts.ctx);
+    const awaitingFirst = await hotGet(env,"await_first:"+userId);
+    if (awaitingFirst) await hotPut(env,"await_first:"+userId,"",60);
+    if (!opts.skipAck) await sendReceipt(env,userId,message.from.language_code,saved.isNew || !!awaitingFirst,opts.ctx);
   } catch { console.warn("Receipt unavailable after forwarding"); }
   return true;
+}
+
+async function handlePrivateBlock(event,env) {
+  if (event.chat?.type !== "private" || event.new_chat_member?.status !== "kicked" ||
+      event.old_chat_member?.status === "kicked" || !event.new_chat_member?.user?.is_bot) return;
+  const id = String(event.chat.id);
+  const state = await loadUserState(env,id);
+  const name = state?.profile?.display || displayName(event.chat);
+  const text = ["🚫 用户已拉黑机器人","昵称："+name,"用户 ID："+id,
+    "对方已停止接收机器人消息。此操作不会改变管理群的封禁名单。"].join("\n");
+  const body = {chat_id:adminChatId(env),text};
+  if (state?.topicThreadId && !state.topicClosed) {
+    try { return await tg("sendMessage",{...body,message_thread_id:Number(state.topicThreadId)},env); }
+    catch(e) { if (!/thread|topic|not found/i.test(e.message)) throw e; }
+  }
+  await tg("sendMessage",body,env);
+}
+
+async function startTopic(message,env,state) {
+  const id = String(message.from.id);
+  if (state?.topicThreadId) {
+    const saved=await saveProfile(message.from,env,state);
+    if (saved.changed && !saved.isNew) await updateTopicProfile(id,saved.profile,state.topicThreadId,env);
+    return;
+  }
+  const saved=await saveProfile(message.from,env,state);
+  if (saved.isNew) await hotPut(env,"await_first:"+id,"1");
+  await getTopicForUser(id,message.from,env,state);
 }
 
 async function handleMessage(message, env, ctx) {
@@ -3494,8 +3572,11 @@ async function handleMessage(message, env, ctx) {
     const state = await loadUserState(env,userId);
     if (await isBanned(userId,env,state) || await isTopicClosed(userId,env,state))
       return notifyBan(env,userId,message.from.language_code);
-    if (await isVerified(userId,env,state)) await deliverGreeting(env,userId,message.from.language_code);
-    else await sendVerifyPrompt(message,env,true);
+    const verified = await isVerified(userId,env,state);
+    const greetingTask = verified
+      ? template(env,"returning",message.from.language_code).then(item=>sendRich(env,userId,item))
+      : sendVerifyPrompt(message,env,true);
+    await Promise.all([greetingTask,startTopic(message,env,state).catch(e=>console.warn("Start card unavailable",e.message))]);
     return;
   }
   if (await privateSettings(message,env,cmd,args.join(" "))) return;
@@ -3685,7 +3766,14 @@ async function handleAdminMessage(message, env) {
     message_id: message.message_id
   };
   if (replyToUserMessageId) copyBody.reply_to_message_id = replyToUserMessageId;
-  const copied = await tg("copyMessage", copyBody, env);
+  let copied;
+  try { copied = await tg("copyMessage",copyBody,env); }
+  catch (e) {
+    if (!/bot was blocked by the user|bot is blocked by the user/i.test(e.message)) throw e;
+    await tg("sendMessage",{chat_id:adminChatId(env),message_thread_id:threadId,
+      text:"⚠️ 消息未送达，对方已拉黑机器人。"},env);
+    return;
+  }
 
   // 记录话题原消息与用户侧副本的对应关系，供编辑同步查找。
   await linkMessages(env, adminChatId(env), message.message_id, Number(userId), copied?.message_id);
