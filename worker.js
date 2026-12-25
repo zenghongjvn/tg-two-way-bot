@@ -201,14 +201,7 @@ function languageLabel(user) {
   catch { return code; }
 }
 async function greeting(env, code) {
-  const keys = localeKeys(code);
-  for (const k of keys) {
-    const raw = await hotGet(env,"welcome:"+k);
-    if (raw) return JSON.parse(raw);
-    if (Object.hasOwn(WELCOME,k)) return {text:WELCOME[k]};
-  }
-  const fallback = await hotGet(env,"welcome:default");
-  return fallback ? JSON.parse(fallback) : {text:WELCOME.en};
+  return template(env,"welcome",code);
 }
 
 // Telegram locale → strings shared by welcome, moderation and verification.
@@ -248,21 +241,23 @@ function uiLanguage(code) {
 function tr(code,key) {
   return UI[uiLanguage(code)][FIELDS.indexOf(key)];
 }
-async function template(env,kind,code) {
-  if (kind === "welcome") return greeting(env,code);
-  const legacy = kind === "ack" ? JSON.parse(await hotGet(env,"receipt") || "null") : null;
-  if (legacy?.off) return legacy;
-  const keys = localeKeys(code);
+async function template(env,kind,code,editing=false) {
+  const legacy = kind==="ack" ? JSON.parse(await hotGet(env,"receipt") || "null") : null;
+  if (legacy?.off && !editing) return legacy;
+  const keys=localeKeys(code);
   for (const k of keys) {
-    const raw = await hotGet(env,kind+":"+k);
+    const raw=await hotGet(env,kind+":"+k);
     if (raw) return JSON.parse(raw);
   }
   if (legacy?.text && keys.includes("zh") && !keys.includes("zh-hant")) return legacy;
-  if (!keys.some(k=>Object.hasOwn(UI,k))) {
-    const raw = await hotGet(env,kind+":default");
-    if (raw) return JSON.parse(raw);
+  // Use the English template with its original Telegram entities and media.
+  if (!keys.includes("en")) {
+    const english=await hotGet(env,kind+":en");
+    if (english) return JSON.parse(english);
   }
-  return {text:kind==="returning" ? RETURNING[uiLanguage(code)] : tr(code,kind),builtin:true};
+  const language = ["ack","blocked","verified"].includes(kind) ? "en" : uiLanguage(code);
+  if (kind==="welcome") return {text:WELCOME[language]};
+  return {text:kind==="returning" ? RETURNING[language] : tr(language,kind),builtin:true};
 }
 async function richCall(method,body,env) {
   try { return await tg(method,body,env); }
@@ -334,14 +329,14 @@ const PANEL = [
   [{text:"屏蔽词",callback_data:"cfg:words"},{text:"封禁名单",callback_data:"cfg:banned"}],
   [{text:"全部管理命令",callback_data:"cfg:help"}]
 ];
-async function privateSettings(message, env, cmd, arg) {
+async function privateSettings(message, env, cmd, arg, authorized=false) {
   const id = message.from.id;
   const say = (text, markup) => tg("sendMessage",{chat_id:id,text,reply_markup:markup},env);
   const prompt = message.reply_to_message;
   const editing = prompt?.from?.is_bot && prompt.text?.startsWith("⚙️ 编辑");
   const setting = Object.hasOwn(LABEL,cmd.slice(1)) && cmd.startsWith("/");
   if (!editing && !setting && !["/settings","/help"].includes(cmd) && !ADMIN_COMMAND_NAMES.has(cmd)) return false;
-  if (!(await isGroupAdmin(message,env))) return true;
+  if (!authorized && !(await isGroupAdmin(message,env))) return true;
   if (editing && !setting && cmd !== "/settings") {
     const key = "edit:"+id+":"+prompt.message_id;
     const target = await hotGet(env,key);
@@ -368,19 +363,20 @@ async function privateSettings(message, env, cmd, arg) {
   }
   if (setting) {
     const kind = cmd.slice(1);
-    const [lang,action] = locale(arg).split(/\s+/);
+    const [selected,action] = locale(arg).split(/\s+/);
+    const lang = selected==="default" ? "en" : selected;
     if (kind === "ack" && ["off","reset"].includes(lang)) {
       if (lang === "off") return say(await hotPut(env,"receipt",'{"off":true}') ? "已关闭全部转发回执，/ack reset 重新开启。" : "保存失败。");
       await hotDelete(env,"receipt");
       return say("已开启转发回执，保留各语言模板。恢复单个语言请用 /ack zh reset。");
     }
     if (!/^(default|[a-z]{2,3}(-[a-z0-9]{2,8})*)$/.test(lang)) {
-      const buttons = Object.keys(UI).concat("default").map((k,i)=>({
-        text:LANGUAGE_NAMES[i] || "其他语言",callback_data:"cfg:"+kind+" "+k
+      const buttons = Object.keys(UI).map((k,i)=>({
+        text:k==="en" ? "English · 默认" : LANGUAGE_NAMES[i],callback_data:"cfg:"+kind+" "+k
       }));
       const rows = [];
       while (buttons.length) rows.push(buttons.splice(0,2));
-      return say(LABEL[kind]+" · 选择语言\n也可发送 "+cmd+" it 添加其他语言。\n预览 "+cmd+" zh preview\n恢复 "+cmd+" zh reset"+
+      return say(LABEL[kind]+" · 选择语言\n未单独配置时优先使用英文模板。\n也可发送 "+cmd+" it 添加其他语言。\n预览 "+cmd+" zh preview\n恢复 "+cmd+" zh reset"+
         (kind==="ack" ? "\n全部关闭 /ack off · 重新开启 /ack reset" : ""),{inline_keyboard:rows});
     }
     const target = kind+":"+lang;
@@ -397,6 +393,9 @@ async function privateSettings(message, env, cmd, arg) {
       return true;
     }
     const hint = ["welcome","returning"].includes(kind) ? "文字或单张图片（可带说明）" : "文字，可包含大会员表情和格式";
+    const current = await template(env,kind,lang,true);
+    await say("当前内容 · "+LABEL[kind]+" ("+lang+")");
+    await sendRich(env,id,current);
     const sent = await say("⚙️ 编辑"+LABEL[kind]+" ("+lang+")\n请回复此消息，发送"+hint+"。"+
       (kind==="verified" ? "\n将替换原欢迎语正文或图片说明，最多 1024 个字符。" : "")+
       "\n10 分钟内有效。取消请回复 /cancel。",{force_reply:true});
@@ -479,7 +478,7 @@ export default {
     if (request.method === "GET" && url.pathname === "/debug") {
       return Response.json({
         worker: "telegram-two-way-bot",
-        version: "start-cards-v3",
+        version: "private-settings-v4",
         hasBotToken: Boolean(env.BOT_TOKEN),
         hasAdminChatId: Boolean(env.ADMIN_CHAT_ID),
         hasWebhookSecret: Boolean(env.WEBHOOK_SECRET),
@@ -1815,6 +1814,7 @@ async function handleMessageReaction(reaction, env) {
     const chatId = reaction.chat?.id;
     const messageId = reaction.message_id;
     if (!chatId || !messageId) return;
+    if (reaction.chat.type==="private" && await privateRole(chatId,env)!==false) return;
     const target = await resolveReplyTarget(env, chatId, messageId);
     if (!target) return;
     const reactions = (reaction.new_reaction || [])
@@ -2094,6 +2094,21 @@ async function resolveUserId(target, env) {
   return null;
 }
 
+// A failed permission lookup must never send a settings message to a forum.
+async function privateRole(id,env) {
+  if (!id) return null;
+  try {
+    const member=await tg("getChatMember",{chat_id:adminChatId(env),user_id:id},env);
+    if (["creator","administrator"].includes(member?.status)) return true;
+    if (["member","restricted","left","kicked"].includes(member?.status)) return false;
+  } catch {}
+  try {
+    const list=await tg("getChatAdministrators",{chat_id:adminChatId(env)},env);
+    if (Array.isArray(list) && list.length) return list.some(m=>m.user?.id===Number(id));
+  } catch {}
+  return null;
+}
+
 async function isGroupAdmin(message, env) {
   const userId = message.from?.id;
   if (!userId) return false;
@@ -2189,6 +2204,7 @@ async function handleEditedMessage(edited, env) {
   const botId = Number(String(env.BOT_TOKEN || "").split(":")[0]);
   if (edited.from && botId && edited.from.id === botId) return;
 
+  if (edited.chat.type==="private" && await privateRole(edited.chat.id,env)!==false) return;
   let target = await resolveReplyTarget(env, edited.chat.id, edited.message_id);
   if (!target) {
     // 对应关系在转发时写入；刚转发完一两秒内就编辑，KV 兜底路径
@@ -2890,6 +2906,7 @@ async function sliderFailTotal(userId, env) {
 // 清失败计数、发确认、补转发扣下的消息；封禁用户只清扣留并提示。
 // 已验证过再走进来（旧按钮重复点）只删提示，不重复发通过通知。
 async function completeVerification(userId, env, ctx, extraMsgs = [], state = null, language) {
+  if (await privateRole(Number(userId),env)!==false) return;
   const passTs = Date.now();
   const original = JSON.parse(await hotGet(env,"vprompt_msgs:"+userId) || "[]").find(x=>x.welcome);
   const code = language || original?.code || state?.profile?.language;
@@ -3564,11 +3581,18 @@ async function handleMessage(message, env, ctx) {
 
   const [token,...args] = (message.text || "").trim().split(/\s+/);
   const cmd = token.split("@")[0].toLowerCase();
+  const admin = await privateRole(message.from.id,env);
+  if (admin===null) {
+    await tg("sendMessage",{chat_id:message.chat.id,text:locale(message.from.language_code).startsWith("zh")
+      ? "暂时无法确认身份，这条消息未转发，请稍后重试。"
+      : "Could not check permissions. This message was not forwarded. Please retry later."},env);
+    return;
+  }
+  if (admin) {
+    if (cmd!=="/start" && await privateSettings(message,env,cmd,args.join(" "),true)) return;
+    return privateSettings(message,env,"/settings","",true);
+  }
   if (cmd === "/start") {
-    if (await isGroupAdmin(message,env)) {
-      await deliverGreeting(env,userId,message.from.language_code);
-      return privateSettings(message,env,"/settings","");
-    }
     const state = await loadUserState(env,userId);
     if (await isBanned(userId,env,state) || await isTopicClosed(userId,env,state))
       return notifyBan(env,userId,message.from.language_code);
@@ -3579,7 +3603,9 @@ async function handleMessage(message, env, ctx) {
     await Promise.all([greetingTask,startTopic(message,env,state).catch(e=>console.warn("Start card unavailable",e.message))]);
     return;
   }
-  if (await privateSettings(message,env,cmd,args.join(" "))) return;
+  if (ADMIN_COMMAND_NAMES.has(cmd) || ["/settings","/help","/cancel"].includes(cmd) ||
+      (cmd.startsWith("/") && Object.hasOwn(LABEL,cmd.slice(1))) ||
+      (message.reply_to_message?.from?.is_bot && message.reply_to_message?.text?.startsWith("⚙️ 编辑"))) return;
 
   // 一次查询拿到用户全部状态，后续判定与转发全程传递，
   // 不再逐项读 KV（无 D1 时 state 为 null，走原 KV 判定）。
