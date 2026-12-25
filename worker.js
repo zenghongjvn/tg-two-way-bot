@@ -342,6 +342,23 @@ function settingsBack(markup, parent = "settings") {
     [settingButton("‹ 返回上一级", parent)]
   ]};
 }
+function previewKey(id, card) {
+  return "settings_preview:"+id+":"+card;
+}
+
+async function removePreview(env, id, card) {
+  if (!card) return;
+  const key = previewKey(id,card);
+  const messageId = Number(await hotGet(env,key));
+  if (!Number.isSafeInteger(messageId) || messageId<=0 || messageId===card) return;
+  try {
+    await tg("deleteMessage",{chat_id:id,message_id:messageId},env);
+  } catch(e) {
+    if (!/message to delete not found/i.test(e.message)) return;
+  }
+  await hotDelete(env,key);
+}
+
 async function settingsCard(env, id, messageId, text, markup, entities) {
   const body = {chat_id:id, text, entities, reply_markup:markup};
   if (messageId) {
@@ -391,6 +408,7 @@ async function configuredLanguages(env,kind) {
 async function privateSettings(message, env, cmd, arg, authorized=false) {
   const id = message.from.id;
   const card = message.settingsCardId;
+  await removePreview(env,id,card);
   const say = (text, markup, entities) => settingsCard(env,id,card,text,markup,entities);
   const prompt = message.reply_to_message;
   const legacyEdit = prompt?.from?.is_bot && prompt.text?.startsWith("⚙️ 编辑");
@@ -428,7 +446,11 @@ async function privateSettings(message, env, cmd, arg, authorized=false) {
     }
     if (legacyEdit) return say("编辑已结束。",settingsBack());
   }
-  if (await hotGet(env,key)) await hotDelete(env,key);
+  const activeInput = JSON.parse(await hotGet(env,key) || "null");
+  if (activeInput) {
+    if (activeInput.card!==card) await removePreview(env,id,activeInput.card);
+    await hotDelete(env,key);
+  }
   if (cmd==="/settings") {
     if (!card) await tg("setMyCommands",{commands:PRIVATE_COMMANDS,scope:{type:"chat",chat_id:id}},env).catch(()=>{});
     return say("⚙️ 机器人设置\n\n选择要修改的内容。欢迎语、验证和回执可按语言单独设置。\n封禁和解封请在管理群操作。",{inline_keyboard:PANEL});
@@ -446,8 +468,14 @@ async function privateSettings(message, env, cmd, arg, authorized=false) {
     const sent = await say(body,settingsBack(null,back),entities);
     if (!await hotPut(env,key,JSON.stringify({target,card:sent.message_id}),600))
       return settingsCard(env,id,sent.message_id,"编辑暂不可用，请重试。",settingsBack(null,back));
-    return true;
+    return sent;
   };
+  if (kind==="verify" && ["hide","show"].includes(lang)) {
+    const hide = lang==="hide";
+    if (!await hotPut(env,"verify_hint_hidden",hide?"1":"0"))
+      return say("保存失败，请重试。",settingsBack(null,"verify"));
+    return privateSettings({...message,notice:hide?"已移除提示文字，验证按钮已保留":"已恢复验证提示"},env,cmd,"",true);
+  }
   if (kind==="ack") {
     if (lang==="custom") return input("timer","⏱ 自定义删除时间\n\n直接发送 1–25 之间的整数，单位为秒。","ack timer");
     if (lang==="timer") {
@@ -472,11 +500,15 @@ async function privateSettings(message, env, cmd, arg, authorized=false) {
       return settingButton((saved.has(k)?"✅ ":"")+name,kind+" "+k+" view");
     });
     const rows = kind==="ack" ? await receiptPanel(env,say) : [];
+    if (kind==="verify") {
+      const hidden = await hotGet(env,"verify_hint_hidden")==="1";
+      rows.push([settingButton(hidden ? "显示验证提示" : "移除验证提示",hidden ? "verify show" : "verify hide")]);
+    }
     while (buttons.length) rows.push(buttons.splice(0,2));
     return say(notice+LABEL[kind]+" · 选择语言\n\n✅ 表示已自定义。未设置时使用该语言内置文案。\n添加其他语言可发送 "+cmd+" it。",settingsBack({inline_keyboard:rows}));
   }
   const target=kind+":"+lang;
-  const parent=kind+" "+lang+" view";
+  const parent=kind+" "+lang+" detail";
   if (action==="reset" || action==="delete") {
     await hotDelete(env,target);
     if (target==="ack:zh") {
@@ -494,19 +526,29 @@ async function privateSettings(message, env, cmd, arg, authorized=false) {
   const title=notice+LABEL[kind]+" · "+lang+"  "+(saved?"✅ 已自定义":"内置默认");
   const buttons=[[settingButton("✏️ 修改内容",kind+" "+lang+" edit")]];
   if (saved) buttons.push([settingButton("删除此语言应答语",kind+" "+lang+" confirm")]);
-  const view=action==="view" || action==="preview";
+  const view=["view","preview","detail"].includes(action);
   const instruction=["welcome","returning"].includes(kind) ? "直接发送文字或单张图片，可带说明。" : "直接发送文字，可含大会员表情。";
   const header=title+(view?"":"\n\n"+instruction+"10 分钟内有效。"+(kind==="verified"?"最多 1024 个字符。":""))+"\n\n当前内容\n";
   const original=item.text || item.caption || (item.photo?"（图片无说明）":"");
   let body=header+original;
   let entities=(item.entities || item.caption_entities || []).map(e=>({...e,offset:e.offset+header.length}));
-  if (body.length>4096 || (item.photo && action!=="edit")) {
-    await sendRich(env,id,item);
-    body=header+"原内容已单独显示。";
+  const separate = item.photo || body.length>4096;
+  const preview = separate && action!=="detail";
+  if (separate) {
+    buttons.unshift([settingButton("查看原内容",kind+" "+lang+" preview")]);
+    body = header+(preview ? "请查看下方预览，返回时会自动删除。" :
+      original.slice(0,600)+(original.length>600?"…":""));
     entities=[];
   }
-  if (!view) return input(target,body,parent,entities);
-  return say(body,settingsBack({inline_keyboard:buttons},kind),entities);
+  const sent = view
+    ? await say(body,settingsBack({inline_keyboard:buttons},kind),entities)
+    : await input(target,body,parent,entities);
+  if (preview && sent?.message_id) {
+    const extra = await sendRich(env,id,item);
+    if (extra?.message_id && !await hotPut(env,previewKey(id,sent.message_id),String(extra.message_id),172800))
+      await tg("deleteMessage",{chat_id:id,message_id:extra.message_id},env).catch(()=>{});
+  }
+  return true;
 }
 async function ensureMenuRegistered(env) {
   try {
@@ -579,7 +621,7 @@ export default {
     if (request.method === "GET" && url.pathname === "/debug") {
       return Response.json({
         worker: "telegram-two-way-bot",
-        version: "localized-settings-v5",
+        version: "preview-cleanup-v6",
         hasBotToken: Boolean(env.BOT_TOKEN),
         hasAdminChatId: Boolean(env.ADMIN_CHAT_ID),
         hasWebhookSecret: Boolean(env.WEBHOOK_SECRET),
@@ -2684,14 +2726,16 @@ async function sendVerifyPrompt(message, env, force = false) {
   const code = message.from.language_code;
   const item = {...await greeting(env,code)};
   const field = item.photo ? "caption" : "text";
-  const hint = await template(env,"verify",code);
-  const original = item[field] || "";
-  const combined = original ? original+"\n\n"+hint.text : hint.text;
-  if (combined.length <= (item.photo ? 1024 : 4096)) {
-    const entities = item.photo ? "caption_entities" : "entities";
-    const offset = combined.length-hint.text.length;
-    item[field] = combined;
-    item[entities] = [...(item[entities]||[]),...(hint.entities||[]).map(e=>({...e,offset:e.offset+offset}))];
+  const hint = await hotGet(env,"verify_hint_hidden")==="1" ? null : await template(env,"verify",code);
+  if (hint) {
+    const original = item[field] || "";
+    const combined = original ? original+"\n\n"+hint.text : hint.text;
+    if (combined.length <= (item.photo ? 1024 : 4096)) {
+      const entities = item.photo ? "caption_entities" : "entities";
+      const offset = combined.length-hint.text.length;
+      item[field] = combined;
+      item[entities] = [...(item[entities]||[]),...(hint.entities||[]).map(e=>({...e,offset:e.offset+offset}))];
+    }
   }
   await deleteVerifyPrompts(userId,env);
   const sent = await sendRich(env,userId,item,verificationButtons(code));
