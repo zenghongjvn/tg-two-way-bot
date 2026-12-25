@@ -103,6 +103,9 @@ const ADMIN_HELP_TEXT = [
   "/settings - 打开设置",
   "/welcome 语言代码 - 编辑欢迎语",
   "/ack - 设置转发成功回执",
+  "/verify - 验证提示",
+  "/verified - 验证成功后的正文",
+  "/blocked - 封禁回执",
   "管理群保留 /ban 和 /unban",
 
   "/words - 查看使用屏蔽词",
@@ -206,22 +209,113 @@ async function greeting(env, code) {
   const fallback = await hotGet(env,"welcome:default");
   return fallback ? JSON.parse(fallback) : {text:WELCOME.en};
 }
-async function deliverGreeting(env, id, code) {
-  const item = await greeting(env,code);
-  const body = {chat_id:id,...item};
-  const method = item.photo ? "sendPhoto" : "sendMessage";
-  const key = item.photo ? "caption_entities" : "entities";
-  try { await tg(method,body,env); }
-  catch {
-    // Keep the Unicode fallback when custom emoji cannot be sent.
-    delete body[key];
-    try { await tg(method,body,env); }
-    catch { await tg("sendMessage",{chat_id:id,text:item.caption || item.text || WELCOME.en},env); }
+
+// Telegram locale → strings shared by welcome, moderation and verification.
+const UI = {
+  "zh": ["滑动验证","答题验证","首次联系请任选一种方式完成验证。","消息已转发，管理员会尽快回复。","验证通过，现在可以直接发送消息了。","你已被封禁，消息不会转发。如有误，可提交一次解封申请。","申请解封","请先完成滑动验证，再提交解封说明。","请发送一条文字说明申诉原因。","申请已提交，请等待管理员审核。","申请未通过，封禁仍然有效。","已解除封禁，现在可以发送消息了。","答案不正确，请重试。","请在 1 分钟后重试。","题目已过期，请重新验证。","仍有留言待转发，请稍后再试。","已验证。"],
+  "zh-hant": ["滑動驗證","答題驗證","首次聯絡請選擇一種方式完成驗證。","訊息已轉發，管理員會盡快回覆。","驗證成功，現在可以傳送訊息了。","你已被封鎖，訊息不會轉發。如有誤，可申訴一次。","申請解封","請先完成滑動驗證。","請傳送一則文字說明申訴原因。","申請已提交，請等待審核。","申請未通過，仍然封鎖。","已解除封鎖。","答案不正確，請重試。","請在 1 分鐘後重試。","題目已過期，請重新驗證。","仍有訊息待轉發，請稍後再試。","已驗證。"],
+  "en": ["Slide","Math quiz","Choose a verification method to start chatting.","Message forwarded. We’ll reply as soon as possible.","Verified! You can send messages now.","You’re blocked. Messages won’t be forwarded. You can appeal once.","Appeal ban","Complete the slider to appeal.","Send your reason in one text message.","Appeal submitted. Please wait for review.","Appeal declined. The ban remains in place.","Ban lifted. You can send messages now.","Incorrect. Try again.","Try again in one minute.","Expired. Please verify again.","Some messages are still pending. Try again later.","Verified."],
+  "ja": ["スライド認証","計算問題","認証方法を選んでください。","転送しました。返信をお待ちください。","認証完了。メッセージを送信できます。","ブロックされているため転送できません。異議申し立ては一度だけ可能です。","解除を申請","スライド認証を完了してください。","理由を一通のメッセージで送ってください。","申請を受け付けました。審査をお待ちください。","申請は却下されました。","ブロックを解除しました。","不正解です。もう一度お試しください。","1分後にお試しください。","期限切れです。再認証してください。","未転送のメッセージがあります。後ほどお試しください。","認証済みです。"],
+  "ko": ["슬라이드 인증","수학 퀴즈","인증 방법을 선택하세요.","메시지를 전달했습니다. 곧 답변드리겠습니다.","인증 완료! 이제 메시지를 보낼 수 있습니다.","차단되어 메시지가 전달되지 않습니다. 한 번 이의 신청할 수 있습니다.","차단 해제 요청","슬라이드 인증을 완료하세요.","이의 신청 사유를 한 메시지로 보내세요.","신청이 접수되었습니다. 검토를 기다려 주세요.","신청이 거절되었습니다.","차단이 해제되었습니다.","틀렸습니다. 다시 시도하세요.","1분 후 다시 시도하세요.","만료되었습니다. 다시 인증하세요.","전달 대기 중입니다. 나중에 다시 시도하세요.","인증되었습니다."],
+  "ru": ["Слайдер","Пример","Выберите способ проверки.","Сообщение передано. Скоро ответим.","Проверка пройдена. Теперь можно писать.","Вы заблокированы. Сообщения не передаются. Доступна одна апелляция.","Обжаловать","Пройдите проверку ползунком.","Напишите причину одним сообщением.","Заявка отправлена. Дождитесь решения.","Заявка отклонена. Блокировка сохранена.","Блокировка снята.","Неверно. Попробуйте снова.","Повторите через минуту.","Время истекло. Пройдите проверку снова.","Не все сообщения переданы. Повторите позже.","Проверено."],
+  "es": ["Deslizar","Cálculo","Elige cómo verificarte.","Mensaje enviado. Te responderemos pronto.","Verificación completada. Ya puedes escribir.","Estás bloqueado. Tus mensajes no se enviarán. Puedes apelar una vez.","Apelar","Completa la verificación deslizante.","Explica el motivo en un mensaje.","Solicitud enviada. Espera la revisión.","Solicitud rechazada. El bloqueo sigue vigente.","Bloqueo eliminado.","Incorrecto. Inténtalo de nuevo.","Espera un minuto.","Ha caducado. Verifícate de nuevo.","Quedan mensajes pendientes. Inténtalo más tarde.","Verificación completada."],
+  "fr": ["Glisser","Calcul","Choisissez une méthode de vérification.","Message transmis. Nous répondrons rapidement.","Vérification réussie. Vous pouvez écrire.","Vous êtes bloqué. Vos messages ne seront pas transmis. Un seul recours est possible.","Contester","Validez le curseur pour continuer.","Expliquez votre demande en un message.","Demande envoyée. Veuillez patienter.","Demande refusée. Le blocage reste actif.","Blocage levé.","Réponse incorrecte. Réessayez.","Réessayez dans une minute.","Délai dépassé. Recommencez la vérification.","Messages en attente. Réessayez plus tard.","Vérification réussie."],
+  "de": ["Schieberegler","Rechenaufgabe","Wähle eine Prüfmethode.","Nachricht weitergeleitet. Wir antworten bald.","Bestätigt! Du kannst jetzt schreiben.","Du bist gesperrt. Nachrichten werden nicht weitergeleitet. Ein Einspruch ist möglich.","Einspruch","Bestätige zuerst mit dem Schieberegler.","Sende die Begründung in einer Nachricht.","Einspruch eingereicht. Bitte warte.","Einspruch abgelehnt. Die Sperre bleibt.","Sperre aufgehoben.","Falsch. Versuche es erneut.","Versuche es in einer Minute erneut.","Abgelaufen. Bitte erneut bestätigen.","Nachrichten ausstehend. Versuche es später erneut.","Bestätigt."],
+  "pt": ["Deslizar","Cálculo","Escolha como se verificar.","Mensagem encaminhada. Responderemos em breve.","Verificação concluída. Já pode enviar mensagens.","Você está bloqueado. Suas mensagens não serão enviadas. Pode recorrer uma vez.","Recorrer","Complete a verificação deslizante.","Envie o motivo em uma mensagem.","Pedido enviado. Aguarde a análise.","Pedido recusado. O bloqueio continua.","Bloqueio removido.","Incorreto. Tente novamente.","Tente novamente em um minuto.","Expirou. Verifique novamente.","Há mensagens pendentes. Tente mais tarde.","Verificação concluída."],
+  "ar": ["التمرير","مسألة حسابية","اختر طريقة التحقق.","تم تحويل رسالتك. سنرد قريبًا.","تم التحقق. يمكنك الآن إرسال الرسائل.","تم حظرك ولن تُحوّل رسائلك. يمكنك الاعتراض مرة واحدة.","طلب رفع الحظر","أكمل التحقق بالتمرير أولًا.","أرسل سبب الاعتراض في رسالة واحدة.","تم تقديم الطلب. يرجى انتظار المراجعة.","رُفض الطلب وما زال الحظر قائمًا.","تم رفع الحظر.","إجابة خاطئة. حاول مجددًا.","حاول بعد دقيقة.","انتهت المهلة. تحقق مرة أخرى.","بعض الرسائل معلقة. حاول لاحقًا.","تم التحقق."],
+  "vi": ["Kéo thanh trượt","Tính toán","Chọn cách xác minh.","Đã chuyển tin nhắn. Chúng tôi sẽ sớm trả lời.","Đã xác minh. Bạn có thể nhắn tin.","Bạn đã bị chặn. Tin nhắn sẽ không được chuyển. Bạn có thể khiếu nại một lần.","Xin bỏ chặn","Hoàn thành xác minh bằng thanh trượt.","Gửi lý do trong một tin nhắn.","Đã gửi yêu cầu. Vui lòng chờ xét duyệt.","Yêu cầu bị từ chối. Bạn vẫn bị chặn.","Đã bỏ chặn.","Chưa đúng. Hãy thử lại.","Thử lại sau một phút.","Đã hết hạn. Hãy xác minh lại.","Tin nhắn đang chờ chuyển. Hãy thử lại sau.","Đã xác minh."]
+};
+const FIELDS = "slide quiz verify ack verified blocked appeal challenge explain pending rejected approved wrong wait expired retry done".split(" ");
+const LABEL = {welcome:"欢迎语",ack:"转发回执",verified:"验证成功",blocked:"封禁回执",verify:"验证提示"};
+const LANGUAGE_NAMES = ["简体中文","繁體中文","English","日本語","한국어","Русский","Español","Français","Deutsch","Português","العربية","Tiếng Việt"];
+function uiLanguage(code) {
+  return localeKeys(code).find(k=>Object.hasOwn(UI,k)) || "en";
+}
+function tr(code,key) {
+  return UI[uiLanguage(code)][FIELDS.indexOf(key)];
+}
+async function template(env,kind,code) {
+  if (kind === "welcome") return greeting(env,code);
+  const legacy = kind === "ack" ? JSON.parse(await hotGet(env,"receipt") || "null") : null;
+  if (legacy?.off) return legacy;
+  const keys = localeKeys(code);
+  for (const k of keys) {
+    const raw = await hotGet(env,kind+":"+k);
+    if (raw) return JSON.parse(raw);
+  }
+  if (legacy?.text && keys.includes("zh") && !keys.includes("zh-hant")) return legacy;
+  if (!keys.some(k=>Object.hasOwn(UI,k))) {
+    const raw = await hotGet(env,kind+":default");
+    if (raw) return JSON.parse(raw);
+  }
+  return {text:tr(code,kind),builtin:true};
+}
+async function richCall(method,body,env) {
+  try { return await tg(method,body,env); }
+  catch(e) {
+    if (/message is not modified/i.test(e.message)) return true;
+    const key = body.caption !== undefined ? "caption_entities" : "entities";
+    if (!body[key]?.length || !/entit|emoji|pars/i.test(e.message)) throw e;
+    const clean = {...body,[key]:body[key].filter(x=>x.type!=="custom_emoji")};
+    return tg(method,clean,env);
   }
 }
+async function sendRich(env,id,item,reply_markup) {
+  if (item.off) return;
+  const {builtin,...rest} = item;
+  const body = {chat_id:Number(id),...rest,reply_markup};
+  if (!item.photo) return richCall("sendMessage",body,env);
+  try { return await richCall("sendPhoto",body,env); }
+  catch(e) {
+    if (!/photo|file|media/i.test(e.message)) throw e;
+    return richCall("sendMessage",{chat_id:Number(id),text:item.caption || WELCOME.en,entities:item.caption_entities,reply_markup},env);
+  }
+}
+async function deliverGreeting(env,id,code) {
+  return sendRich(env,id,await greeting(env,code));
+}
+function verificationButtons(code) {
+  return {inline_keyboard:[[
+    ...(selfOrigin ? [{text:"🧩 "+tr(code,"slide"),web_app:{url:selfOrigin+"/verify?lang="+uiLanguage(code)}}] : []),
+    {text:"🧮 "+tr(code,"quiz"),callback_data:"vnet"}
+  ]]};
+}
+async function showVerified(env,id,code,original) {
+  const item = await template(env,"verified",code);
+  if (original?.message_id) {
+    const base = {chat_id:Number(id),message_id:original.message_id,reply_markup:{inline_keyboard:[]}};
+    try {
+      if (original.photo) return await richCall("editMessageCaption",{...base,caption:item.text,caption_entities:item.entities},env);
+      return await richCall("editMessageText",{...base,text:item.text,entities:item.entities},env);
+    } catch(e) {
+      if (!/not found|can't be edited|can not be edited|too long/i.test(e.message)) throw e;
+    }
+  }
+  return sendRich(env,id,item);
+}
+async function sendReceipt(env,id,code,first=false,ctx) {
+  const item = await template(env,"ack",code);
+  if (item.off || (item.builtin && !first)) return;
+  const sent = await sendRich(env,id,item);
+  if (item.builtin && sent?.message_id && ctx?.waitUntil) {
+    ctx.waitUntil(new Promise(r=>setTimeout(r,5000)).then(()=>tg("deleteMessage",{
+      chat_id:Number(id),message_id:sent.message_id
+    },env)).catch(()=>{}));
+  }
+}
+async function notifyBan(env,id,code) {
+  const appeal = await getAppeal(String(id),env);
+  if (["pending","rejected"].includes(appeal?.status))
+    return sendRich(env,id,{text:tr(code,appeal.status)});
+  return sendRich(env,id,await template(env,"blocked",code),{
+    inline_keyboard:[[{text:"📝 "+tr(code,"appeal"),callback_data:"appeal:start"}]]
+  });
+}
+
 const PANEL = [
   [{text:"👋 欢迎语",callback_data:"cfg:welcome"},{text:"💬 转发回执",callback_data:"cfg:ack"}],
-  [{text:"📊 统计",callback_data:"cfg:stats"},{text:"🛡 反广告",callback_data:"cfg:antispam"}],
+  [{text:"✅ 验证成功",callback_data:"cfg:verified"},{text:"🚫 封禁回执",callback_data:"cfg:blocked"}],
+  [{text:"🧩 验证提示",callback_data:"cfg:verify"},{text:"📊 统计",callback_data:"cfg:stats"},{text:"🛡 反广告",callback_data:"cfg:antispam"}],
   [{text:"屏蔽词",callback_data:"cfg:words"},{text:"封禁名单",callback_data:"cfg:banned"}],
   [{text:"全部管理命令",callback_data:"cfg:help"}]
 ];
@@ -230,50 +324,67 @@ async function privateSettings(message, env, cmd, arg) {
   const say = (text, markup) => tg("sendMessage",{chat_id:id,text,reply_markup:markup},env);
   const prompt = message.reply_to_message;
   const editing = prompt?.from?.is_bot && prompt.text?.startsWith("⚙️ 编辑");
-  if (!editing && !["/settings","/welcome","/ack","/help"].includes(cmd) && !ADMIN_COMMAND_NAMES.has(cmd)) return false;
+  const setting = Object.hasOwn(LABEL,cmd.slice(1)) && cmd.startsWith("/");
+  if (!editing && !setting && !["/settings","/help"].includes(cmd) && !ADMIN_COMMAND_NAMES.has(cmd)) return false;
   if (!(await isGroupAdmin(message,env))) return true;
-  if (editing && !["/ack","/settings","/welcome"].includes(cmd)) {
+  if (editing && !setting && cmd !== "/settings") {
     const key = "edit:"+id+":"+prompt.message_id;
     const target = await hotGet(env,key);
     if (!target) return say("编辑已结束，请重新打开 /settings。");
     if (cmd === "/cancel") { await hotDelete(env,key); return say("已取消。"); }
-    const ack = target === "receipt";
     const photo = message.photo?.at(-1)?.file_id;
-    if (message.media_group_id || (ack ? !message.text : !message.text && !photo))
-      return say("请回复原提示，发送"+(ack ? "一条文字。" : "一条文字或单张图片，可带说明。"));
-    const value = ack ? {text:message.text} : photo ?
-      {photo,caption:message.caption || "",caption_entities:message.caption_entities} :
+    if (message.media_group_id || (!message.text && !(photo && target.startsWith("welcome:"))))
+      return say("请回复原提示。欢迎语可用单张图片，其他回执请发送文字。");
+    if (target.startsWith("verified:") && message.text.length>1024)
+      return say("内容过长，请缩短到 1024 字符以内，重新回复原提示。");
+    const value = photo ? {photo,caption:message.caption || "",caption_entities:message.caption_entities} :
       {text:message.text,entities:message.entities};
     if (!await hotPut(env,target,JSON.stringify(value))) return say("保存失败，请重试。");
     await hotDelete(env,key);
     await say("已保存。下方是预览。");
-    if (ack) await say(value.text);
-    else await deliverGreeting(env,id,target.slice(8));
+    await sendRich(env,id,value);
+    if (target.startsWith("ack:") && JSON.parse(await hotGet(env,"receipt")||"null")?.off)
+      await say("回执当前已关闭，发送 /ack reset 启用。");
     return true;
   }
   if (cmd === "/settings") {
     await tg("setMyCommands",{commands:PRIVATE_COMMANDS,scope:{type:"chat",chat_id:id}},env).catch(()=>{});
     return say("⚙️ 机器人设置\n仅管理群管理员可用。封禁和解封请在管理群操作。",{inline_keyboard:PANEL});
   }
-  if (cmd === "/welcome" || cmd === "/ack") {
-    const ack = cmd === "/ack";
+  if (setting) {
+    const kind = cmd.slice(1);
     const [lang,action] = locale(arg).split(/\s+/);
-    if (!ack && !/^(default|[a-z]{2,3}(-[a-z0-9]{2,8})*)$/.test(lang)) {
-      return say("选择语言，或发送 /welcome fr 等语言代码。\n按 Telegram 界面语言匹配。未支持的语言使用默认欢迎语。\n预览 /welcome zh preview\n恢复 /welcome zh reset",{inline_keyboard:[
-        [{text:"简体中文",callback_data:"cfg:welcome zh"},{text:"繁體中文",callback_data:"cfg:welcome zh-hant"}],
-        [{text:"English",callback_data:"cfg:welcome en"},{text:"日本語",callback_data:"cfg:welcome ja"}],
-        [{text:"Русский",callback_data:"cfg:welcome ru"},{text:"默认",callback_data:"cfg:welcome default"}]
-      ]});
+    if (kind === "ack" && ["off","reset"].includes(lang)) {
+      if (lang === "off") return say(await hotPut(env,"receipt",'{"off":true}') ? "已关闭全部转发回执，/ack reset 重新开启。" : "保存失败。");
+      await hotDelete(env,"receipt");
+      return say("已开启转发回执，保留各语言模板。恢复单个语言请用 /ack zh reset。");
     }
-    const target = ack ? "receipt" : "welcome:"+lang;
-    if ((ack ? lang : action) === "reset") {
-      await hotDelete(env,target); return say("已恢复默认设置。");
+    if (!/^(default|[a-z]{2,3}(-[a-z0-9]{2,8})*)$/.test(lang)) {
+      const buttons = Object.keys(UI).concat("default").map((k,i)=>({
+        text:LANGUAGE_NAMES[i] || "其他语言",callback_data:"cfg:"+kind+" "+k
+      }));
+      const rows = [];
+      while (buttons.length) rows.push(buttons.splice(0,2));
+      return say(LABEL[kind]+" · 选择语言\n也可发送 "+cmd+" it 添加其他语言。\n预览 "+cmd+" zh preview\n恢复 "+cmd+" zh reset"+
+        (kind==="ack" ? "\n全部关闭 /ack off · 重新开启 /ack reset" : ""),{inline_keyboard:rows});
     }
-    if (ack && lang === "off") return say(await hotPut(env,target,'{"off":true}') ? "已关闭转发回执。" : "保存失败。");
-    if (!ack && action === "preview") { await deliverGreeting(env,id,lang); return true; }
-    const hint = ack ? "转发回执\n回复此消息，发送每次转发成功后显示的文字。\n关闭 /ack off · 恢复首次提示 /ack reset" :
-      "欢迎语 ("+lang+")\n回复此消息，发送文字或一张带说明的图片，可包含自定义表情。";
-    const sent = await say("⚙️ 编辑"+hint+"\n10 分钟内有效。取消请回复 /cancel。",{force_reply:true});
+    const target = kind+":"+lang;
+    if (action === "reset") {
+      await hotDelete(env,target);
+      if (kind==="ack" && lang==="zh" && JSON.parse(await hotGet(env,"receipt")||"null")?.text)
+        await hotDelete(env,"receipt");
+      return say("已恢复默认设置。");
+    }
+    if (action === "preview") {
+      const item = await template(env,kind,lang);
+      if (item.off) return say("回执已关闭，用 /ack reset 开启。");
+      await sendRich(env,id,item);
+      return true;
+    }
+    const hint = kind==="welcome" ? "文字或单张图片（可带说明）" : "文字，可包含大会员表情和格式";
+    const sent = await say("⚙️ 编辑"+LABEL[kind]+" ("+lang+")\n请回复此消息，发送"+hint+"。"+
+      (kind==="verified" ? "\n将替换原欢迎语正文或图片说明，最多 1024 个字符。" : "")+
+      "\n10 分钟内有效。取消请回复 /cancel。",{force_reply:true});
     if (!await hotPut(env,"edit:"+id+":"+sent.message_id,target,600)) await say("编辑暂不可用，请重试。");
     return true;
   }
@@ -377,7 +488,7 @@ export default {
     }
 
     if (url.pathname === "/verify" && request.method === "GET") {
-      return new Response(VERIFY_PAGE_HTML, {
+      return new Response(localizedPage(url), {
         headers: { "content-type": "text/html; charset=utf-8" }
       });
     }
@@ -960,7 +1071,7 @@ async function saveProfile(user, env, state = null) {
     firstName: user.first_name || "",
     lastName: user.last_name || "",
     username: user.username || "",
-    display: displayName(user),
+    display: displayName(user), language: user.language_code || state?.profile?.language || "",
     updatedAt: Date.now()
   };
 
@@ -971,7 +1082,7 @@ async function saveProfile(user, env, state = null) {
     old.username !== profile.username;
   const usernameLower = profile.username.toLowerCase();
   // 资料没变就不写：热路径每条消息零写入。
-  if (!old || changed || (state && state.username !== usernameLower)) {
+  if (!old || changed || profile.language !== old.language || (state && state.username !== usernameLower)) {
     const ok = await updateUserState(env, id,
       { profile, username: usernameLower }, state);
     if (!ok) {
@@ -1264,7 +1375,21 @@ async function banUser(userId, info, env, state = null) {
   if (state) state.banned = true;
 }
 
+async function clearAppeal(env,userId,state=null) {
+  await setAppealState(env,userId,null,state);
+  const old = await getAppeal(userId,env);
+  if (old && ["pending","rejected"].includes(old.status))
+    await saveAppeal(userId,{...old,status:"cleared",decidedAt:Date.now()},env);
+}
+
 async function unbanUser(userId, env, state = null) {
+  const current = state || await loadUserState(env,userId);
+  if (current?.topicClosed && current.topicThreadId) {
+    try {
+      await tg("reopenForumTopic",{chat_id:adminChatId(env),message_thread_id:Number(current.topicThreadId)},env);
+    } catch(e) { if (!/NOT_MODIFIED|not modified|not found|TOPIC_NOT_MODIFIED/i.test(e.message)) throw e; }
+  }
+  await clearAppeal(env,userId,state);
   await env.BOT_DATA.delete(`ban:${userId}`);
   await env.BOT_DATA.delete(`ban_info:${userId}`);
   await env.BOT_DATA.delete(`topic_closed:${userId}`);
@@ -1548,7 +1673,7 @@ async function saveAppeal(userId, appeal, env) {
         "INSERT INTO appeals (user_id, status, platforms, explanation, created_at, decided_at) " +
         "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(user_id) DO UPDATE SET " +
         "status = excluded.status, platforms = excluded.platforms, " +
-        "explanation = excluded.explanation, decided_at = excluded.decided_at"
+        "explanation = excluded.explanation, created_at = excluded.created_at, decided_at = excluded.decided_at"
       ).bind(String(userId), appeal.status, appeal.platforms || "",
         appeal.explanation || "", appeal.createdAt || Date.now(),
         appeal.decidedAt || null).run();
@@ -1573,41 +1698,7 @@ async function antispamBan(message, platforms, env, state = null) {
   }, env, state);
   await hotDelete(env, `vhold:${userId}`);
   if (state) state.heldRaw = null;
-  await sendAntispamBanNotice(message.chat.id, userId, platforms, env);
-}
-
-async function sendAntispamBanNotice(chatId, userId, platforms, env) {
-  const appeal = await getAppeal(userId, env);
-  if (appeal?.status === "pending") {
-    await tg("sendMessage", {
-      chat_id: chatId,
-      text: "你的解封申请已提交，正在等待管理员审核，结果会通知你。"
-    }, env);
-    return;
-  }
-  if (appeal?.status === "rejected") {
-    await tg("sendMessage", {
-      chat_id: chatId,
-      text: "你的解封申请未通过审核，封禁继续有效，无法再申请。"
-    }, env);
-    return;
-  }
-  const platformText = platforms && platforms.length
-    ? platforms.join("、")
-    : "反广告平台";
-  await tg("sendMessage", {
-    chat_id: chatId,
-    text: [
-      "🚫 你已被封禁",
-      "",
-      `原因：你的账号被反广告平台（${platformText}）标记为广告/骚扰账号，系统已自动封禁，你的消息不会转发给管理员。`,
-      "",
-      "如果你认为这是误判，可以申请解封（只有一次机会）：先完成滑动验证，再提交解封说明，管理员审核后决定是否解除封禁。"
-    ].join("\n"),
-    reply_markup: {
-      inline_keyboard: [[{ text: "📝 申请解封", callback_data: "appeal:start" }]]
-    }
-  }, env);
+  await notifyBan(env,userId,message.from.language_code);
 }
 
 // 屏蔽词预设组（分组参考 rose-panel-bot 的预设，MIT）：
@@ -2309,7 +2400,38 @@ const VERIFY_PAGE_HTML = `<!DOCTYPE html>
 </body>
 </html>
 `;
-
+const SLIDER_COPY = {
+  zh:["拖动滑块，把拼图块对准缺口","换一张","网络错误，请重试。","请从 Telegram 打开。"],
+  "zh-hant":["拖動滑塊，對準拼圖缺口","換一張","網路錯誤，請重試。","請從 Telegram 開啟。"],
+  en:["Drag the piece into the gap","New puzzle","Connection failed. Retry.","Open in Telegram."],
+  ja:["ピースを空白に合わせてください","別の画像","接続エラー。再試行してください。","Telegram から開いてください。"],
+  ko:["조각을 빈칸에 맞춰 주세요","새 퍼즐","연결 오류입니다. 다시 시도하세요.","Telegram에서 열어 주세요."],
+  ru:["Перетащите фрагмент в вырез","Другой пазл","Ошибка сети. Повторите.","Откройте в Telegram."],
+  es:["Arrastra la pieza al hueco","Cambiar","Error de conexión. Reintenta.","Abre desde Telegram."],
+  fr:["Glissez la pièce dans le trou","Changer","Erreur réseau. Réessayez.","Ouvrez depuis Telegram."],
+  de:["Ziehe das Teil in die Lücke","Neues Bild","Netzwerkfehler. Erneut versuchen.","In Telegram öffnen."],
+  pt:["Arraste a peça até a lacuna","Trocar","Erro de conexão. Tente novamente.","Abra no Telegram."],
+  ar:["اسحب القطعة إلى الفراغ","تغيير","خطأ في الاتصال. حاول مجددًا.","افتح من تيليجرام."],
+  vi:["Kéo mảnh ghép vào chỗ trống","Đổi hình","Lỗi mạng. Hãy thử lại.","Mở từ Telegram."]
+};
+function localizedPage(url) {
+  const code=uiLanguage(url.searchParams.get("lang"));
+  const [drag,refresh,error,open]=SLIDER_COPY[code];
+  const words = {
+    "真人验证":tr(code,"slide"),"拖动滑块，把拼图块对准图中的缺口":drag,"拖动滑块完成拼图":"⇆",
+    "拖动滑块，把拼图块对准缺口。":drag,"换一张":refresh,"加载中…":"…","遇到问题？改用答题验证":tr(code,"quiz"),
+    "错误次数过多，请 1 分钟后再试。":tr(code,"wait"),"你目前无法使用此机器人。":tr(code,"blocked"),
+    "加载失败，请关闭后重试。":error,"网络错误，请重试。":error,"✅ 验证通过！正在返回聊天…":"✅ "+tr(code,"done"),
+    "滑块错误次数过多，请关闭页面改用答题验证，或 1 分钟后再试。":tr(code,"wait"),
+    "拼图已过期，已为你换一张。":tr(code,"expired"),"位置不对，再试一次。":tr(code,"wrong"),
+    "正在发送答题验证到聊天…":"…","✅ 已发送到聊天，返回聊天答题即可。":"✅ Telegram · "+tr(code,"quiz"),
+    "发送失败，请重试。":error,"请从 Telegram 里打开本页完成验证。":open
+  };
+  let html=VERIFY_PAGE_HTML.replace('lang="zh"','lang="'+code+'"');
+  if(url.searchParams.has("appeal")) html=html.replace('id="toQuiz"','id="toQuiz" style="display:none"');
+  for (const [key,value] of Object.entries(words)) html=html.replaceAll(key,value);
+  return html;
+}
 // ================= 私聊真人验证（滑动验证 / 答题验证） =================
 // 流程：未验证用户（含老用户）私聊发消息 → 消息先扣在 KV（vhold:），
 // 机器人回一条带两个并排按钮的验证提示：「🧩 滑动验证」打开小程序
@@ -2373,7 +2495,9 @@ async function deleteVerifyMessages(userId, env, keys, beforeTs = Infinity) {
     }
     for (const item of targets) {
       try {
-        await tg("deleteMessage", { chat_id: item.chat_id, message_id: item.message_id }, env);
+        if (item.welcome) {
+          if (beforeTs === Infinity) await tg("editMessageReplyMarkup",{chat_id:item.chat_id,message_id:item.message_id,reply_markup:{inline_keyboard:[]}},env);
+        } else await tg("deleteMessage", { chat_id: item.chat_id, message_id: item.message_id }, env);
       } catch {}
     }
   }
@@ -2390,28 +2514,26 @@ async function sendVerifyPrompt(message, env, force = false) {
     const last = Number((await hotGet(env, `vprompt:${userId}`)) || 0);
     if (now - last < 10 * 60 * 1000) return;
   }
-  await hotPut(env, `vprompt:${userId}`, String(now), 3600);
-  const chinese = locale(message.from.language_code).startsWith("zh");
-  const keyboard = {
-    inline_keyboard: [[
-      ...(selfOrigin
-        ? [{ text: chinese ? "🧩 滑动验证" : "🧩 Slide", web_app: { url: `${selfOrigin}/verify` } }]
-        : []),
-      { text: chinese ? "🧮 答题验证" : "🧮 Quiz", callback_data: "vnet" }
-    ]]
-  };
-  // 发新提示前先删掉旧提示，聊天里只留最新一条验证消息。
-  await deleteVerifyPrompts(userId, env);
-  const sent = await tg("sendMessage", {
-    chat_id: message.chat.id,
-    text: chinese ? "首次联系请先完成真人验证。任选下方一种方式即可，只需验证一次。"
-      : "Please verify once before chatting. Choose the slider or the math quiz below.",
-    reply_markup: keyboard
-  }, env);
-  if (sent && sent.message_id) {
-    await hotPut(env, `vprompt_msgs:${userId}`,
-      JSON.stringify([{ chat_id: message.chat.id, message_id: sent.message_id, ts: Date.now() }]),
-      7 * 24 * 3600);
+
+  const code = message.from.language_code;
+  const item = {...await greeting(env,code)};
+  const field = item.photo ? "caption" : "text";
+  const hint = await template(env,"verify",code);
+  const original = item[field] || "";
+  const combined = original ? original+"\n\n"+hint.text : hint.text;
+  if (combined.length <= (item.photo ? 1024 : 4096)) {
+    const entities = item.photo ? "caption_entities" : "entities";
+    const offset = combined.length-hint.text.length;
+    item[field] = combined;
+    item[entities] = [...(item[entities]||[]),...(hint.entities||[]).map(e=>({...e,offset:e.offset+offset}))];
+  }
+  await deleteVerifyPrompts(userId,env);
+  const sent = await sendRich(env,userId,item,verificationButtons(code));
+  if (sent?.message_id) {
+    await hotPut(env,"vprompt:"+userId,String(now),3600);
+    await hotPut(env,"vprompt_msgs:"+userId,JSON.stringify([{
+      chat_id:message.chat.id,message_id:sent.message_id,ts:Date.now(),welcome:true,photo:!!sent.photo,code
+    }]),7*86400);
   }
 }
 
@@ -2718,8 +2840,10 @@ async function sliderFailTotal(userId, env) {
 // 验证通过的统一收尾（滑块与答题共用）：删验证提示消息、打标、
 // 清失败计数、发确认、补转发扣下的消息；封禁用户只清扣留并提示。
 // 已验证过再走进来（旧按钮重复点）只删提示，不重复发通过通知。
-async function completeVerification(userId, env, ctx, extraMsgs = [], state = null) {
+async function completeVerification(userId, env, ctx, extraMsgs = [], state = null, language) {
   const passTs = Date.now();
+  const original = JSON.parse(await hotGet(env,"vprompt_msgs:"+userId) || "[]").find(x=>x.welcome);
+  const code = language || original?.code || state?.profile?.language;
   // 已知 ID 的验证消息（如刚答对的那道题）直接删，不依赖存储记录。
   for (const item of extraMsgs) {
     if (!item || !item.chat_id || !item.message_id) continue;
@@ -2751,15 +2875,12 @@ async function completeVerification(userId, env, ctx, extraMsgs = [], state = nu
   if (await isBanned(userId, env, state)) {
     await hotDelete(env, `vhold:${userId}`);
     if (state) state.heldRaw = null;
-    await tg("sendMessage", {
-      chat_id: Number(userId),
-      text: "你目前无法向此机器人发送消息。"
-    }, env);
+    await notifyBan(env,userId,code);
     return;
   }
-  // 先补转发再发通知：旧顺序先通知后补发，补发失败时用户已被告知
-  // 「已转给管理员」而消息实际卡死（2026-12-02 实测）。补发后仍有
-  // 残留时提醒用户重试。
+  // Replace the welcome first. A Telegram edit failure must not lose held messages.
+  try { await showVerified(env,userId,code,original); }
+  catch { console.warn("Unable to update verification message"); }
   const delivered = await replayHeldMessages(userId, env, state);
   // 回放中触发自动封禁：封禁提醒已按静默设置处理，这里不再发
   // 「验证通过、消息已转发」的成功通知。
@@ -2767,14 +2888,8 @@ async function completeVerification(userId, env, ctx, extraMsgs = [], state = nu
   if (fresh ? fresh.banned : await isBanned(userId, env)) return;
   const stillHeld = state && state.heldRaw !== undefined
     ? state.heldRaw : await hotGet(env, `vhold:${userId}`);
-  const receipt = JSON.parse(await hotGet(env,"receipt") || "null");
-  const success = delivered ? (receipt?.text || "你的消息已转给管理员。") : "现在可以直接发送消息了。";
-  await tg("sendMessage", {
-    chat_id: Number(userId),
-    text: stillHeld ? "✅ 验证通过，仍有消息待转发，请稍后再发一条消息重试。"
-      : delivered && receipt?.text ? success : "✅ 验证通过！" + (receipt?.off && delivered ? "" : success)
-
-  }, env);
+  if (delivered) await sendReceipt(env,userId,code,true,ctx);
+  if (stillHeld) await sendRich(env,userId,{text:tr(code,"retry")});
 }
 
 // ---------- 聊天答题验证（验证页打不开时的全网通入口） ----------
@@ -2782,7 +2897,7 @@ async function completeVerification(userId, env, ctx, extraMsgs = [], state = nu
 // 「🧮 答题验证」按钮走 callback，全程在 Telegram 内出题点选，
 // 不依赖任何外部网络。题目生成器、vquiz: 状态和
 // completeVerification 收尾与滑动验证共用防刷规则。
-async function sendChatQuiz(userId, chatId, env) {
+async function sendChatQuiz(userId, chatId, env, code) {
   let fails = 0;
   try {
     const existing = JSON.parse((await hotGet(env, `vquiz:${userId}`)) || "null");
@@ -2796,7 +2911,7 @@ async function sendChatQuiz(userId, chatId, env) {
   await deleteVerifyMessages(userId, env, ["vquiz_msgs"]);
   const sent = await tg("sendMessage", {
     chat_id: chatId,
-    text: `答题验证（答对即可通过）：\n\n${question.q}`,
+    text: tr(code,"quiz")+"\n\n"+question.q,
     reply_markup: {
       inline_keyboard: question.options.map((opt, i) => [{ text: opt, callback_data: `vq:${i}` }])
     }
@@ -2823,7 +2938,7 @@ async function handleVerifyToQuiz(request, env) {
   if (Date.now() < cooldownUntil) {
     return Response.json({ ok: false, error: "cooldown" }, { status: 429 });
   }
-  await sendChatQuiz(userId, Number(userId), env);
+  await sendChatQuiz(userId, Number(userId), env,user.language_code);
   return Response.json({ ok: true });
 }
 
@@ -2832,6 +2947,7 @@ async function handleCallbackQuery(query, env, ctx) {
   const chat = query.message?.chat;
   const messageId = query.message?.message_id;
   const data = query.data || "";
+  const code = query.from?.language_code;
   const answer = async (text) => {
     try {
       await tg("answerCallbackQuery", {
@@ -2945,28 +3061,27 @@ async function handleCallbackQuery(query, env, ctx) {
       await answer();
       return;
     }
-    const info = await getBanInfo(userId, env);
-    if (!(await isBanned(userId, env)) || info?.source !== "antispam") {
-      await answer("你当前没有可申诉的封禁。");
+    if (!(await isBanned(userId,env)) && !(await isTopicClosed(userId,env))) {
+      await answer(tr(code,"approved"));
       return;
     }
     const appeal = await getAppeal(userId, env);
     if (appeal?.status === "pending") {
-      await answer("解封申请已提交，等待管理员审核。");
+      await answer(tr(code,"pending"));
       return;
     }
     if (appeal?.status === "rejected") {
-      await answer("解封申请未通过，无法再申请。");
+      await answer(tr(code,"rejected"));
       return;
     }
     await setAppealState(env, userId, "await_slider");
     await answer();
     await tg("sendMessage", {
       chat_id: chat.id,
-      text: "申请解封前请先完成滑动验证，验证通过后按提示提交解封说明。",
+      text: tr(code,"challenge"),
       reply_markup: selfOrigin ? {
         inline_keyboard: [[
-          { text: "🧩 滑动验证", web_app: { url: `${selfOrigin}/verify` } }
+          { text:"🧩 "+tr(code,"slide"), web_app:{url:selfOrigin+"/verify?appeal=1&lang="+uiLanguage(code)} }
         ]]
       } : undefined
     }, env);
@@ -2979,17 +3094,18 @@ async function handleCallbackQuery(query, env, ctx) {
       return;
     }
     const approved = data.startsWith("appeal:ok:");
-    const targetId = data.slice("appeal:ok:".length);
+    const [, ,targetId,stamp] = data.split(":");
     const appeal = await getAppeal(targetId, env);
-    if (!appeal || appeal.status !== "pending") {
+    if (!appeal || appeal.status !== "pending" || (stamp ? Number(stamp)!==appeal.createdAt :
+        !!(await hotGet(env,"appeal_v2:"+targetId))) || !await isBanned(targetId,env)) {
       await answer("这条申请已处理或不存在。");
       return;
     }
+    if (approved) await unbanUser(targetId,env);
     appeal.status = approved ? "approved" : "rejected";
     appeal.decidedAt = Date.now();
     await saveAppeal(targetId, appeal, env);
     await setAppealState(env, targetId, null);
-    if (approved) await unbanUser(targetId, env);
     await answer(approved ? "已通过解封。" : "已驳回，继续封禁。");
     if (messageId && query.message?.text) {
       try {
@@ -3005,9 +3121,7 @@ async function handleCallbackQuery(query, env, ctx) {
     try {
       await tg("sendMessage", {
         chat_id: Number(targetId),
-        text: approved
-          ? "✅ 你的解封申请已通过，封禁已解除，现在可以直接发消息联系管理员。"
-          : "❌ 你的解封申请未通过审核，封禁继续有效，无法再申请。"
+        text: tr((await getProfile(env,targetId))?.language,approved ? "approved":"rejected")
       }, env);
     } catch {}
     return;
@@ -3018,61 +3132,62 @@ async function handleCallbackQuery(query, env, ctx) {
   }
   const state = await loadUserState(env, userId);
   if (await isVerified(userId, env, state)) {
-    await answer("你已经验证过了，可以直接发消息。");
+    await answer(tr(code,"done"));
     // 残留的验证消息（提示/旧题目）顺手删掉，不留重复验证入口。
     if ((data === "vnet" || data.startsWith("vq:")) && messageId) {
       try {
-        await tg("deleteMessage", { chat_id: chat.id, message_id: messageId }, env);
+        if (data==="vnet") await tg("editMessageReplyMarkup",{chat_id:chat.id,message_id:messageId,reply_markup:{inline_keyboard:[]}},env);
+        else await tg("deleteMessage",{chat_id:chat.id,message_id:messageId},env);
       } catch {}
       await deleteVerifyPrompts(userId, env);
     }
     return;
   }
   if (await isBanned(userId, env, state)) {
-    await answer("你目前无法使用此机器人。");
+    await answer(); await notifyBan(env,userId,code);
     return;
   }
   if (data === "vnet") {
     const cooldownUntil = Number((await hotGet(env, `vcool:${userId}`)) || 0);
     if (Date.now() < cooldownUntil) {
-      await answer("错误次数过多，请 1 分钟后再试。");
+      await answer(tr(code,"wait"));
       return;
     }
     await answer();
-    await sendChatQuiz(userId, chat.id, env);
+    await sendChatQuiz(userId,chat.id,env,code);
     return;
   }
   if (data.startsWith("vq:")) {
     const choice = Number(data.slice(3));
     const raw = await hotGet(env, `vquiz:${userId}`);
     if (!raw) {
-      await answer("题目已过期，请重新点验证按钮。");
+      await answer(tr(code,"expired"));
       return;
     }
     const record = JSON.parse(raw);
     if (Date.now() > record.exp) {
       await hotDelete(env, `vquiz:${userId}`);
-      await answer("题目已过期，请重新点验证按钮。");
+      await answer(tr(code,"expired"));
       return;
     }
     if (choice === record.correct) {
       await hotDelete(env, `vquiz:${userId}`);
-      await answer("✅ 答对了！");
+      await answer();
       await completeVerification(userId, env, ctx,
-        messageId ? [{ chat_id: chat.id, message_id: messageId }] : [], state);
+        messageId ? [{ chat_id: chat.id, message_id: messageId }] : [], state,code);
       return;
     }
     record.fails += 1;
     if (record.fails >= 3) {
       await hotDelete(env, `vquiz:${userId}`);
       await hotPut(env, `vcool:${userId}`, String(Date.now() + 60 * 1000), 120);
-      await answer("答错次数过多，请 1 分钟后再试。");
+      await answer(tr(code,"wait"));
       if (messageId) {
         try {
           await tg("editMessageText", {
             chat_id: chat.id,
             message_id: messageId,
-            text: "❌ 答错次数过多，请 1 分钟后重新验证。"
+            text: tr(code,"wait")
           }, env);
         } catch {}
       }
@@ -3081,13 +3196,13 @@ async function handleCallbackQuery(query, env, ctx) {
     const question = makeQuizQuestion();
     const next = { correct: question.correct, fails: record.fails, exp: record.exp };
     await hotPut(env, `vquiz:${userId}`, JSON.stringify(next), 360);
-    await answer("答错了，换一题再试。");
+      await answer(tr(code,"wrong"));
     if (messageId) {
       try {
         await tg("editMessageText", {
           chat_id: chat.id,
           message_id: messageId,
-          text: `答题验证（答对即可通过）：\n\n${question.q}`,
+          text: tr(code,"quiz")+"\n\n"+question.q,
           reply_markup: {
             inline_keyboard: question.options.map((opt, i) => [{ text: opt, callback_data: `vq:${i}` }])
           }
@@ -3191,17 +3306,17 @@ async function handleVerifySubmit(request, env, ctx) {
   const state = await loadUserState(env, userId);
   // 申诉滑动验证通过：推进到提交说明一步，不走普通验证收尾
   // （普通收尾对封禁用户只会回一句无法发送）。
-  if ((await getAppealState(env, userId, state)) === "await_slider") {
+  if (await isBanned(userId,env,state) && (await getAppealState(env,userId,state)) === "await_slider") {
     await setAppealState(env, userId, "await_text", state);
     await markVerified(env, userId, state);
     await deleteVerifyPrompts(userId, env);
     await tg("sendMessage", {
       chat_id: Number(userId),
-      text: "✅ 滑动验证通过。请直接发送你的解封说明（一条文字消息即可），说明会转发给管理员审核，通过后解除封禁。"
+      text: tr(user.language_code,"explain")
     }, env);
     return Response.json({ ok: true });
   }
-  await completeVerification(userId, env, ctx, [], state);
+  await completeVerification(userId, env, ctx, [], state,user.language_code);
   return Response.json({ ok: true });
 }
 
@@ -3232,10 +3347,7 @@ async function processUserMessage(message, env, opts = {}) {
     if (await getSilentBanEnabled(env)) return;
 
     const threadId = await getTopicForUser(userId, message.from, env, state);
-    await tg("sendMessage", {
-      chat_id: message.chat.id,
-      text: "你的消息命中屏蔽规则，已被系统自动封禁。"
-    }, env);
+    await notifyBan(env,userId,message.from.language_code);
     await withTopicRetry(userId, message.from, env, threadId, tid =>
       tg("sendMessage", {
         chat_id: adminId,
@@ -3315,10 +3427,7 @@ async function processUserMessage(message, env, opts = {}) {
   }, state);
   if (forward.closed) {
     // 话题已被管理员关闭：不重建、不转发，告诉用户会话已关闭。
-    await tg("sendMessage", {
-      chat_id: message.chat.id,
-      text: "该会话已被管理员关闭，你目前无法发送消息。"
-    }, env);
+    await notifyBan(env,userId,message.from.language_code);
     return;
   }
   threadId = forward.threadId;
@@ -3354,29 +3463,7 @@ async function processUserMessage(message, env, opts = {}) {
 
   if (opts.skipAck) return true;
   try {
-    const receipt = JSON.parse(await hotGet(env,"receipt") || "null");
-    if (receipt?.off || (!saved.isNew && !receipt?.text)) return true;
-    const ack = await tg("sendMessage", {
-      chat_id: message.chat.id,
-      text: receipt?.text || "已收到你的消息，请稍候，管理员会尽快回复。"
-
-    }, env);
-    // 这条提示 5 秒后自动删除，不留在用户聊天里。
-    const ctx = opts.ctx;
-    if (!receipt && ack && ack.message_id && ctx && typeof ctx.waitUntil === "function") {
-      ctx.waitUntil((async () => {
-        try {
-          await new Promise(resolve => setTimeout(resolve, 5000));
-          await tg("deleteMessage", {
-            chat_id: message.chat.id,
-            message_id: ack.message_id
-          }, env);
-        } catch (e) {
-          // 删除失败不影响主流程（比如用户已先删了这条消息）。
-          console.error("delete ack failed:", e?.message || String(e));
-        }
-      })());
-    }
+    await sendReceipt(env,userId,message.from.language_code,saved.isNew,opts.ctx);
   } catch { console.warn("Receipt unavailable after forwarding"); }
   return true;
 }
@@ -3400,14 +3487,15 @@ async function handleMessage(message, env, ctx) {
   const [token,...args] = (message.text || "").trim().split(/\s+/);
   const cmd = token.split("@")[0].toLowerCase();
   if (cmd === "/start") {
-    try { await deliverGreeting(env,message.chat.id,message.from.language_code); }
-    catch { console.warn("Welcome unavailable"); }
     if (await isGroupAdmin(message,env)) {
-      await privateSettings(message,env,"/settings","");
-      return;
+      await deliverGreeting(env,userId,message.from.language_code);
+      return privateSettings(message,env,"/settings","");
     }
     const state = await loadUserState(env,userId);
-    if (!await isVerified(userId,env,state)) await sendVerifyPrompt(message,env,true);
+    if (await isBanned(userId,env,state) || await isTopicClosed(userId,env,state))
+      return notifyBan(env,userId,message.from.language_code);
+    if (await isVerified(userId,env,state)) await deliverGreeting(env,userId,message.from.language_code);
+    else await sendVerifyPrompt(message,env,true);
     return;
   }
   if (await privateSettings(message,env,cmd,args.join(" "))) return;
@@ -3416,74 +3504,53 @@ async function handleMessage(message, env, ctx) {
   // 不再逐项读 KV（无 D1 时 state 为 null，走原 KV 判定）。
   const state = await loadUserState(env, userId);
 
-  // 话题已关闭（= 封禁）：只回一句提醒，不转发、不重建。
-  // 放在封禁判断前面，关话题的用户收到的是会话已关闭的提醒。
-  if (await isTopicClosed(userId, env, state)) {
-    await tg("sendMessage", {
-      chat_id: message.chat.id,
-      text: "该会话已被管理员关闭，你目前无法发送消息。"
-    }, env);
-    return;
-  }
-
+  const banned = await isBanned(userId,env,state) || await isTopicClosed(userId,env,state);
   // 解封申诉说明捕获：滑动验证已通过、正在等说明时，
   // 用户发的文字就是申诉说明，转发管理群等管理员按钮审核。
-  if (message.text &&
+  if (banned && message.text &&
       (await getAppealState(env, userId, state)) === "await_text") {
     const explanation = message.text.trim().slice(0, 1000);
     const info = await getBanInfo(userId, env);
     const platforms = (info?.reason || "").match(/（(.+)）/)?.[1] || "";
-    await saveAppeal(userId, {
-      status: "pending", platforms, explanation, createdAt: Date.now()
-    }, env);
-    await setAppealState(env, userId, null, state);
-    await saveProfile(message.from, env, state);
-    await tg("sendMessage", {
-      chat_id: adminId,
-      text: [
-        "📝 解封申请（反广告平台标记）",
-        `昵称：${displayName(message.from)}`,
-        `用户名：${message.from.username ? "@" + message.from.username : "未设置"}`,
-        `用户 ID：${userId}`,
-        `标记平台：${platforms || "反广告平台"}`,
-        `封禁时间：${info ? formatBanTime(info.time) : "无记录"}`,
-        "",
-        "解封说明：",
-        explanation
-      ].join("\n"),
-      reply_markup: {
-        inline_keyboard: [[
-          { text: "✅ 通过解封", callback_data: `appeal:ok:${userId}` },
-          { text: "❌ 不通过", callback_data: `appeal:no:${userId}` }
-        ]]
-      }
-    }, env);
-    await tg("sendMessage", {
-      chat_id: message.chat.id,
-      text: "📨 解封说明已提交给管理员审核，结果会通知你。审核期间封禁继续有效。"
-    }, env);
+    const prior = await getAppeal(userId,env);
+    if (["pending","rejected"].includes(prior?.status)) return notifyBan(env,userId,message.from.language_code);
+    const stamp = Date.now();
+    const request = {status:"pending",platforms,explanation,createdAt:stamp};
+    await saveAppeal(userId,request,env);
+    await hotPut(env,"appeal_v2:"+userId,"1");
+    try {
+      await saveProfile(message.from, env, state);
+      await tg("sendMessage", {
+        chat_id: adminId,
+        text: [
+          "📝 解封申请",
+          `昵称：${displayName(message.from)}`,
+          `用户名：${message.from.username ? "@" + message.from.username : "未设置"}`,
+          `用户 ID：${userId}`,
+          "封禁原因："+(info?.reason || "未记录"),
+          `封禁时间：${info ? formatBanTime(info.time) : "无记录"}`,
+          "",
+          "解封说明：",
+          explanation
+        ].join("\n"),
+        reply_markup: {
+          inline_keyboard: [[
+            { text: "✅ 通过解封", callback_data: `appeal:ok:${userId}:${stamp}` },
+            { text: "❌ 不通过", callback_data: `appeal:no:${userId}:${stamp}` },
+          ]]
+        }
+      }, env);
+    } catch (e) {
+      await saveAppeal(userId,{...request,status:"retry"},env);
+      await sendRich(env,userId,{text:tr(message.from.language_code,"retry")});
+      return;
+    }
+    await setAppealState(env,userId,null,state);
+    await sendRich(env,userId,{text:tr(message.from.language_code,"pending")});
     return;
   }
 
-  if (await isBanned(userId, env, state)) {
-    const info = await getBanInfo(userId, env);
-    if (info?.source === "antispam") {
-      // 反广告封禁：回原因 + 申诉入口，10 分钟内不重复发。
-      const last = Number((await hotGet(env, `asnotice:${userId}`)) || 0);
-      if (Date.now() - last >= 10 * 60 * 1000) {
-        await hotPut(env, `asnotice:${userId}`, String(Date.now()), 3600);
-        const platforms = (info.reason || "").match(/（(.+)）/)?.[1]
-          ?.split("、") || [];
-        await sendAntispamBanNotice(message.chat.id, userId, platforms, env);
-      }
-      return;
-    }
-    await tg("sendMessage", {
-      chat_id: message.chat.id,
-      text: "你目前无法向此机器人发送消息。"
-    }, env);
-    return;
-  }
+  if (banned) return notifyBan(env,userId,message.from.language_code);
 
   // 反广告平台检查：宽松/标准只查未验证的新用户（首次联系），
   // 严格连已验证老用户也查（结果有缓存，不会每条都问平台）。
@@ -3574,6 +3641,7 @@ async function handleTopicCloseEvent(message, env) {
     // 自动封禁/手动封禁的记录不因重开话题被清掉。
     const info = await getBanInfo(userId, env);
     if (info?.source === "topic_close") {
+      await clearAppeal(env,userId);
       await env.BOT_DATA.delete(`ban:${userId}`);
       await env.BOT_DATA.delete(`ban_info:${userId}`);
       await updateUserState(env, userId, { banned: false });
@@ -3760,7 +3828,8 @@ async function handleAdminCommand(message, text, env) {
         text: message.reply_to_message?.text || message.reply_to_message?.caption || "",
         source: "manual"
       }, env);
-      const profile = await getProfile(env, targetId);
+      const profile = await getProfile(env,targetId);
+      if (profile) await notifyBan(env,targetId,profile.language).catch(()=>{});
       let label = `用户 ID：${targetId}`;
       if (profile) {
         label = [
