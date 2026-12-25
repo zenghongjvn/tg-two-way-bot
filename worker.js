@@ -36,8 +36,8 @@
  *
  * 命令菜单（setMyCommands 分级注册）：
  *   普通用户（私聊/默认）只看到 /start；
- *   管理命令菜单使用 chat_administrators 作用域，仅管理群管理员可见。
- *   部署后在管理群发送 /setmenu，或访问 /setup?secret=<WEBHOOK_SECRET> 完成注册。
+ *   OWNER_ID 绑定唯一配置者。管理群中的 /ban 和 /unban 仅对本人可用。
+ *   菜单按机器人、绑定群及所有者自动注册。
  *
  * 消息编辑同步：
  *   用户或管理员编辑一条已转发消息时，另一侧的机器人副本同步修改
@@ -168,7 +168,7 @@ const ADMIN_COMMAND_NAMES = new Set([
 
 // 命令菜单版本号：改动 USER_COMMANDS / ADMIN_COMMANDS 后改这个值，
 // Worker 下次冷启动时自动重新注册菜单，不用手动跑 /setmenu。
-const MENU_VERSION = "private-settings-v1";
+const MENU_VERSION = "owner-menu-v2";
 
 const GROUP_COMMANDS = ADMIN_COMMANDS.filter(c => ["ban","unban"].includes(c.command));
 const PRIVATE_COMMANDS = [...USER_COMMANDS, {command:"settings",description:"欢迎语、转发回执与管理工具"},
@@ -413,6 +413,7 @@ async function privateSettings(message, env, cmd, arg, authorized=false) {
   const prompt = message.reply_to_message;
   const legacyEdit = prompt?.from?.is_bot && prompt.text?.startsWith("⚙️ 编辑");
   const setting = cmd.startsWith("/") && Object.hasOwn(LABEL,cmd.slice(1));
+  if (!isOwner(id,env)) return true;
   if (!authorized && !legacyEdit && !setting && !["/settings","/help"].includes(cmd) && !ADMIN_COMMAND_NAMES.has(cmd)) return false;
   if (!authorized && !await isGroupAdmin(message,env)) return true;
   const key = "settings_input:"+id;
@@ -552,23 +553,32 @@ async function privateSettings(message, env, cmd, arg, authorized=false) {
 }
 async function ensureMenuRegistered(env) {
   try {
-    const current = await env.BOT_DATA.get("menu_version");
+    const key = "menu_version:"+routingScope(env)+":"+ownerId(env);
+    const current = await env.BOT_DATA.get(key);
     if (current === MENU_VERSION) return;
     await registerCommands(env);
-    await env.BOT_DATA.put("menu_version", MENU_VERSION);
+    await env.BOT_DATA.put(key, MENU_VERSION);
   } catch (e) {
     console.error("ensureMenuRegistered failed:", e?.message || String(e));
   }
 }
 
-// 分级注册命令菜单：管理员菜单使用 chat_administrators 作用域，
-// 只有管理群的创建者/管理员能看到；普通用户在任何位置只看到 /start。
+// 管理菜单只注册到绑定所有者的私聊和指定群成员作用域。
 async function registerCommands(env) {
   const adminId = adminChatId(env);
   await tg("setMyCommands", { commands: USER_COMMANDS, scope: { type: "default" } }, env);
   await tg("setMyCommands", { commands: USER_COMMANDS, scope: { type: "all_private_chats" } }, env);
-  await tg("setMyCommands", { commands: GROUP_COMMANDS, scope: { type: "chat", chat_id: adminId } }, env);
-  await tg("setMyCommands", { commands: GROUP_COMMANDS, scope: { type: "chat_administrators", chat_id: adminId } }, env);
+  await tg("deleteMyCommands",{scope:{type:"chat",chat_id:adminId}},env);
+  await tg("deleteMyCommands",{scope:{type:"chat_administrators",chat_id:adminId}},env);
+  const owner = ownerId(env);
+  if (owner) {
+    await tg("setMyCommands",{commands:GROUP_COMMANDS,scope:{type:"chat_member",chat_id:adminId,user_id:owner}},env);
+    try {
+      await tg("setMyCommands",{commands:PRIVATE_COMMANDS,scope:{type:"chat",chat_id:owner}},env);
+    } catch (error) {
+      if (!/chat not found|bot was blocked/i.test(error.message)) throw error;
+    }
+  }
 
   // 机器人说明一律用简体中文。
   await tg("setMyShortDescription", { short_description: "直接发消息联系管理员。" }, env);
@@ -621,28 +631,13 @@ export default {
     if (request.method === "GET" && url.pathname === "/debug") {
       return Response.json({
         worker: "telegram-two-way-bot",
-        version: "preview-cleanup-v6",
+        version: "owner-binding-v7",
         hasBotToken: Boolean(env.BOT_TOKEN),
         hasAdminChatId: Boolean(env.ADMIN_CHAT_ID),
         hasWebhookSecret: Boolean(env.WEBHOOK_SECRET),
         hasKvBinding: Boolean(env.BOT_DATA),
         hasD1Binding: Boolean(env.BOT_DB)
       });
-    }
-
-    if (request.method === "GET" && url.pathname === "/setup") {
-      if (!env.BOT_TOKEN || !env.ADMIN_CHAT_ID || !env.WEBHOOK_SECRET || !env.BOT_DATA || !env.BOT_DB) {
-        return new Response("Worker configuration incomplete", { status: 500 });
-      }
-      if (url.searchParams.get("secret") !== env.WEBHOOK_SECRET) {
-        return new Response("Forbidden", { status: 403 });
-      }
-      try {
-        const result = await registerCommands(env);
-        return Response.json({ ok: true, ...result });
-      } catch (error) {
-        return Response.json({ ok: false, error: error?.message || String(error) }, { status: 500 });
-      }
     }
 
     if (url.pathname === "/verify" && request.method === "GET") {
@@ -710,6 +705,11 @@ export default {
     // 一个话题（2026-12-10 实测：删话题后用户发 1 条消息冒出两个话题）。
     // 先记再处理，24 小时过期；处理中途异常也照常返回 200，Telegram
     // 不会因此重发，所以先记不会丢消息。
+    try {
+      if (!await acceptChat(update,env)) return new Response("OK");
+    } catch {
+      return new Response("Chat check unavailable",{status:503});
+    }
     if (update.update_id != null && !update.message_reaction) {
       // D1 原子去重；D1 故障 fail-open，不退回 KV 写。
       if (!(await claimUpdate(env, update.update_id))) {
@@ -761,6 +761,38 @@ async function tg(method, body, env) {
     throw new Error(`Telegram ${method} failed: ${data.description || response.status}`);
   }
   return data.result;
+}
+
+function ownerId(env) {
+  const value = String(env.OWNER_ID || "").trim();
+  return /^[1-9]\d*$/.test(value) && Number.isSafeInteger(Number(value)) ? Number(value) : null;
+}
+
+function isOwner(id,env) {
+  return !!ownerId(env) && Number(id)===ownerId(env);
+}
+
+function routingScope(env) {
+  const bot = String(env.BOT_TOKEN || "").split(":")[0];
+  if (!/^\d+$/.test(bot)) throw new Error("Invalid bot identifier");
+  return bot+":"+adminChatId(env);
+}
+
+async function acceptChat(update, env) {
+  const membership = update.my_chat_member;
+  const chat = membership?.chat || update.message?.chat || update.edited_message?.chat ||
+    update.message_reaction?.chat || update.callback_query?.message?.chat || update.channel_post?.chat;
+  if (!chat) return !update.callback_query;
+  if (chat.type==="private" || chat.id===adminChatId(env)) return true;
+  if (["group","supergroup","channel"].includes(chat.type)) {
+    if (membership && ["left","kicked"].includes(membership.new_chat_member?.status)) return false;
+    try {
+      await tg("leaveChat",{chat_id:chat.id},env);
+    } catch (error) {
+      if (!/not a member|chat not found|already left|kicked/i.test(error.message)) throw error;
+    }
+  }
+  return false;
 }
 
 function adminChatId(env) {
@@ -1016,7 +1048,7 @@ async function readLegacyUserState(env, userId) {
     get(`topic_closed:${userId}`), get(`profile:${userId}`),
     get(`user_topic:${userId}`), get(`muted:${userId}`),
     get(`appeal_state:${userId}`), get(`aswhite:${userId}`),
-    get(`vhold:${userId}`), get(`aswarn:${userId}`)
+    get(`vhold:${routingScope(env)}:${userId}`), get(`aswarn:${userId}`)
   ]);
   const profile = parseProfileRaw(profileRaw);
   let mutedUntil = 0;
@@ -1055,12 +1087,12 @@ async function loadUserState(env, userId) {
       "h2.value AS aswarn_value, h2.expires_at AS aswarn_expires_at " +
       "FROM (SELECT ? AS base_id) base " +
       "LEFT JOIN user_state u ON u.user_id = base.base_id " +
-      "LEFT JOIN hot_kv h1 ON h1.key = 'vhold:' || base.base_id " +
+      "LEFT JOIN hot_kv h1 ON h1.key = ? || base.base_id " +
       "LEFT JOIN hot_kv h2 ON h2.key = 'aswarn:' || base.base_id"
-    ).bind(userId).first();
+    ).bind(userId,"vhold:"+routingScope(env)+":").first();
   } catch (e) {
     console.error("loadUserState D1 failed, fallback KV:", e?.message || String(e));
-    return stateFromParts(userId, await readLegacyUserState(env, userId));
+    return scopedState(env,userId, await readLegacyUserState(env, userId));
   }
   const now = Date.now();
   const heldRaw = row?.held_value &&
@@ -1084,7 +1116,7 @@ async function loadUserState(env, userId) {
     heldRaw,
     aswarnRaw
   };
-  if (Number(row?.kv_backfilled) === 1) return stateFromParts(userId, fromRow);
+  if (Number(row?.kv_backfilled) === 1) return scopedState(env,userId, fromRow);
 
   const legacy = await readLegacyUserState(env, userId);
   const merged = {
@@ -1103,13 +1135,13 @@ async function loadUserState(env, userId) {
     aswarnRaw: fromRow.aswarnRaw || legacy.aswarnRaw
   };
   if (!fromRow.heldRaw && legacy.heldRaw) {
-    await hotPut(env, `vhold:${userId}`, legacy.heldRaw, 86400);
+    await hotPut(env, `vhold:${routingScope(env)}:${userId}`, legacy.heldRaw, 86400);
   }
   if (!fromRow.aswarnRaw && legacy.aswarnRaw) {
     await hotPut(env, `aswarn:${userId}`, legacy.aswarnRaw, 86400);
   }
   await updateUserState(env, userId, { ...merged, kvBackfilled: true });
-  return stateFromParts(userId, merged);
+  return scopedState(env,userId, merged);
 }
 
 async function getProfile(env, userId, state = null) {
@@ -1134,25 +1166,17 @@ async function getProfile(env, userId, state = null) {
 
 // 话题 -> 用户反查：D1 user_state 优先，KV topic_user 兜底并回填。
 async function getTopicUser(env, threadId) {
-  if (await d1Available(env)) {
-    try {
-      const row = await env.BOT_DB.prepare(
-        "SELECT user_id FROM user_state WHERE topic_thread_id = ? " +
-        "ORDER BY updated_at DESC LIMIT 1"
-      ).bind(Number(threadId)).first();
-      if (row?.user_id) return String(row.user_id);
-    } catch (e) {
-      console.error("getTopicUser D1 failed:", e?.message || String(e));
-    }
+  if (!threadId) return null;
+  return await hotGet(env,"bound_topic:"+routingScope(env)+":"+threadId);
+}
+
+async function scopedState(env,userId,parts) {
+  const state = stateFromParts(userId,parts);
+  if (state?.topicThreadId && String(await getTopicUser(env,state.topicThreadId))!==String(userId)) {
+    state.topicThreadId=null;
+    state.topicClosed=false;
   }
-  let userId = null;
-  try {
-    userId = await env.BOT_DATA.get(`topic_user:${threadId}`);
-  } catch {}
-  if (userId && useD1Sync(env)) {
-    await updateUserState(env, userId, { topicThreadId: Number(threadId) });
-  }
-  return userId ? String(userId) : null;
+  return state;
 }
 
 // 注册用户数：D1 资料与 KV 旧资料按 ID 去重合并，避免迁移后变小。
@@ -1276,7 +1300,7 @@ async function getTopicForUser(userId,user,env,state=null) {
   if (state?.topicThreadId) return Number(state.topicThreadId);
   if (!env.BOT_DB || !await d1Available(env)) return createUserTopic(userId,user,env,state);
   // Two starts, or a start and a first message, can arrive concurrently.
-  const key = "topic_create:"+userId;
+  const key = "topic_create:"+routingScope(env)+":"+userId;
   const owner = crypto.randomUUID();
   for (let n=0;n<24;n++) {
     const now=Date.now();
@@ -1322,7 +1346,7 @@ async function createUserTopic(userId, user, env, state = null) {
     `用户语言：${languageLabel(user)}`,
     "",
     "直接在本话题内回复，即可发送给用户。",
-    "本话题可用 /ban、/unban，其他设置请私聊机器人发送 /settings。"
+    "机器人所有者可在话题内使用 /ban、/unban，私聊使用 /settings。"
   ].join("\n");
 
   // 建一个新话题、保存映射并发送资料卡，返回话题 ID 与发卡结果。
@@ -1344,6 +1368,8 @@ async function createUserTopic(userId, user, env, state = null) {
         name: title
       }, env);
     }
+    if (!await hotPut(env,"bound_topic:"+routingScope(env)+":"+topic.message_thread_id,userId))
+      throw new Error("Failed to bind new topic");
     await env.BOT_DATA.put(key, String(topic.message_thread_id));
     await env.BOT_DATA.put(`topic_user:${topic.message_thread_id}`, String(userId));
     await updateUserState(env, userId,
@@ -1359,6 +1385,7 @@ async function createUserTopic(userId, user, env, state = null) {
     // 空壳，当场删掉映射重建一个（最多一次），把卡发进新话题；
     // 第二个话题的发卡结果不再触发重建，后续转发自带失效自愈兜底。
     console.warn(`[topic] ghost topic ${created.threadId} for user ${userId}, recreating once`);
+    await hotDelete(env,"bound_topic:"+routingScope(env)+":"+created.threadId);
     await env.BOT_DATA.delete(`topic_user:${created.threadId}`);
     await env.BOT_DATA.delete(key);
     await updateUserState(env, userId, { topicThreadId: null }, state);
@@ -1444,6 +1471,7 @@ async function recreateTopicForUser(userId, user, env, oldThreadId, state = null
     }
   }
   await hotPut(env, `topic_rebuilt_at:${userId}`, String(Date.now()), 3600);
+  if (oldThreadId) await hotDelete(env,"bound_topic:"+routingScope(env)+":"+oldThreadId);
   if (oldThreadId) await env.BOT_DATA.delete(`topic_user:${oldThreadId}`);
   await env.BOT_DATA.delete(`user_topic:${userId}`);
   await updateUserState(env, userId, { topicThreadId: null }, state);
@@ -1887,7 +1915,7 @@ async function antispamBan(message, platforms, env, state = null) {
     text: message.text || message.caption || "",
     source: "antispam"
   }, env, state);
-  await hotDelete(env, `vhold:${userId}`);
+  await hotDelete(env, `vhold:${routingScope(env)}:${userId}`);
   if (state) state.heldRaw = null;
   await notifyBan(env,userId,message.from.language_code);
 }
@@ -2239,6 +2267,7 @@ async function resolveUserId(target, env) {
 
 // A failed permission lookup must never send a settings message to a forum.
 async function privateRole(id,env) {
+  if (isOwner(id,env)) return true;
   if (!id) return null;
   try {
     const member=await tg("getChatMember",{chat_id:adminChatId(env),user_id:id},env);
@@ -2253,19 +2282,7 @@ async function privateRole(id,env) {
 }
 
 async function isGroupAdmin(message, env) {
-  const userId = message.from?.id;
-  if (!userId) return false;
-
-  try {
-    const member = await tg("getChatMember", {
-      chat_id: adminChatId(env),
-      user_id: userId
-    }, env);
-    return member.status === "creator" || member.status === "administrator";
-  } catch (error) {
-    console.error("getChatMember failed:", error?.message || String(error));
-    return false;
-  }
+  return !message.sender_chat && isOwner(message.from?.id,env);
 }
 
 // 消息编辑同步：转发时记录「原消息 <-> 机器人副本」的双向对应关系。
@@ -2281,10 +2298,10 @@ const EMAP_TTL_SECONDS = 3 * 24 * 3600;
 async function resolveReplyTarget(env, fromChatId, repliedMessageId) {
   if (!fromChatId || !repliedMessageId) return null;
   try {
-    const raw = await hotGet(env, `emap:${fromChatId}:${repliedMessageId}`);
+    const raw = await hotGet(env, `emap:${routingScope(env)}:${fromChatId}:${repliedMessageId}`);
     if (!raw) return null;
     const target = JSON.parse(raw);
-    if (target && target.c && target.m) return target;
+    if (target && target.c && target.m && (Number(fromChatId)===adminChatId(env) || Number(target.c)===adminChatId(env))) return target;
   } catch {
     return null;
   }
@@ -2295,8 +2312,8 @@ async function linkMessages(env, aChatId, aMessageId, bChatId, bMessageId) {
   if (!aChatId || !aMessageId || !bChatId || !bMessageId) return;
   const expiresAt = Date.now() + EMAP_TTL_SECONDS * 1000;
   const rows = [
-    [`emap:${aChatId}:${aMessageId}`, JSON.stringify({ c: bChatId, m: bMessageId })],
-    [`emap:${bChatId}:${bMessageId}`, JSON.stringify({ c: aChatId, m: aMessageId })]
+    [`emap:${routingScope(env)}:${aChatId}:${aMessageId}`, JSON.stringify({ c: bChatId, m: bMessageId })],
+    [`emap:${routingScope(env)}:${bChatId}:${bMessageId}`, JSON.stringify({ c: aChatId, m: aMessageId })]
   ];
   if (await d1Available(env)) {
     try {
@@ -2665,7 +2682,7 @@ async function isVerified(userId, env, state = null) {
 
 async function holdMessage(message, env, state = null) {
   const userId = String(message.from.id);
-  const key = `vhold:${userId}`;
+  const key = `vhold:${routingScope(env)}:${userId}`;
   let list = [];
   try {
     list = JSON.parse((await hotGet(env, key)) || "[]");
@@ -2748,7 +2765,7 @@ async function sendVerifyPrompt(message, env, force = false) {
 }
 
 async function replayHeldMessages(userId, env, state = null) {
-  const key = `vhold:${userId}`;
+  const key = `vhold:${routingScope(env)}:${userId}`;
   const raw = state && state.heldRaw !== undefined
     ? state.heldRaw : await hotGet(env, key);
   let list = [];
@@ -3084,7 +3101,7 @@ async function completeVerification(userId, env, ctx, extraMsgs = [], state = nu
   await markVerified(env, userId, state);
   await hotDelete(env, `vfail:${userId}`);
   if (await isBanned(userId, env, state)) {
-    await hotDelete(env, `vhold:${userId}`);
+    await hotDelete(env, `vhold:${routingScope(env)}:${userId}`);
     if (state) state.heldRaw = null;
     await notifyBan(env,userId,code);
     return;
@@ -3098,7 +3115,7 @@ async function completeVerification(userId, env, ctx, extraMsgs = [], state = nu
   const fresh = await loadUserState(env, userId);
   if (fresh ? fresh.banned : await isBanned(userId, env)) return;
   const stillHeld = state && state.heldRaw !== undefined
-    ? state.heldRaw : await hotGet(env, `vhold:${userId}`);
+    ? state.heldRaw : await hotGet(env, `vhold:${routingScope(env)}:${userId}`);
   if (delivered) await sendReceipt(env,userId,code,true,ctx);
   if (stillHeld) await sendRich(env,userId,{text:tr(code,"retry")});
 }
@@ -3169,7 +3186,7 @@ async function handleCallbackQuery(query, env, ctx) {
   };
   if (data.startsWith("cfg:")) {
     if (chat?.type !== "private" || chat.id !== query.from.id || !await isGroupAdmin(query,env))
-      return answer("仅限管理员私聊操作。");
+      return answer("仅限机器人所有者私聊操作。");
     await answer();
     const text = "/" + data.slice(4);
     const [cmd,...args] = text.split(" ");
@@ -3180,7 +3197,7 @@ async function handleCallbackQuery(query, env, ctx) {
   if (data.startsWith("banned:")) {
     if (chat?.type !== "private" || chat.id !== query.from.id ||
         !(await isGroupAdmin({ from: query.from }, env))) {
-      await answer("只有管理群管理员可以查看封禁名单。");
+      await answer("只有机器人所有者可以查看封禁名单。");
       return;
     }
     const page = Number(data.slice("banned:".length));
@@ -3203,7 +3220,7 @@ async function handleCallbackQuery(query, env, ctx) {
   if (data.startsWith("antispam:")) {
     if (chat?.type !== "private" || chat.id !== query.from.id ||
         !(await isGroupAdmin({ from: query.from }, env))) {
-      await answer("只有管理群管理员可以调整拦截强度。");
+      await answer("只有机器人所有者可以调整拦截强度。");
       return;
     }
     const level = data.slice("antispam:".length);
@@ -3230,7 +3247,7 @@ async function handleCallbackQuery(query, env, ctx) {
   if (data.startsWith("kwgroup:")) {
     if (chat?.type !== "private" || chat.id !== query.from.id ||
         !(await isGroupAdmin({ from: query.from }, env))) {
-      await answer("只有管理群管理员可以调整屏蔽词预设。");
+      await answer("只有机器人所有者可以调整屏蔽词预设。");
       return;
     }
     const group = KEYWORD_PRESET_GROUPS.find(
@@ -3302,7 +3319,7 @@ async function handleCallbackQuery(query, env, ctx) {
   if (data.startsWith("appeal:ok:") || data.startsWith("appeal:no:")) {
     if (!chat || chat.id !== adminChatId(env) ||
         !(await isGroupAdmin({ from: query.from }, env))) {
-      await answer("只有管理群管理员可以审核解封申请。");
+      await answer("只有机器人所有者可以审核解封申请。");
       return;
     }
     const approved = data.startsWith("appeal:ok:");
@@ -3735,6 +3752,10 @@ async function handleMessage(message, env, ctx) {
     return;
   }
   if (admin) {
+    if (!isOwner(userId,env)) {
+      await tg("sendMessage",{chat_id:message.chat.id,text:"仅机器人所有者可配置。请在指定管理群的话题内回复用户。"},env);
+      return;
+    }
     if (cmd!=="/start" && await privateSettings(message,env,cmd,args.join(" "),true)) return;
     return privateSettings(message,env,"/settings","",true);
   }
@@ -3867,12 +3888,6 @@ async function handleTopicCloseEvent(message, env) {
   if (threadId) {
     userId = await getTopicUser(env, threadId);
   }
-  if (!userId) {
-    // 兜底：从话题名里取用户 ID（话题名格式是“昵称 · 用户ID”）。
-    const name = (closed ? message.forum_topic_closed : message.forum_topic_reopened)?.name || "";
-    const m = String(name).match(/(\d+)\s*$/);
-    if (m) userId = m[1];
-  }
   if (!userId) return true;
   if (closed) {
     await env.BOT_DATA.put(`topic_closed:${userId}`, "1");
@@ -3905,7 +3920,10 @@ async function handleTopicCloseEvent(message, env) {
 }
 
 async function handleAdminMessage(message, env) {
-  if (await handleTopicCloseEvent(message, env)) return;
+  if (message.forum_topic_closed || message.forum_topic_reopened) {
+    if (await isGroupAdmin(message,env)) await handleTopicCloseEvent(message,env);
+    return;
+  }
   const threadId = message.message_thread_id || null;
   const text = message.text || "";
 
@@ -3988,9 +4006,9 @@ async function handleAdminCommand(message, text, env) {
     await tg("sendMessage", body, env);
   };
 
-  // 仅允许管理群创建者或管理员使用管理命令。
+  // 管理操作只认绑定的 Telegram 用户。
   if (!(await isGroupAdmin(message, env))) {
-    await reply("⛔ 只有管理群管理员可以使用管理指令。");
+    await reply("⛔ 只有机器人所有者可以使用管理指令。");
     return true;
   }
 
