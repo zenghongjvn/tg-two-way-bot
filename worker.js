@@ -93,11 +93,9 @@
 
 const TG_API = "https://api.telegram.org";
 
-const USER_HELP_TEXT = [
-  "你好！请直接发送文字、图片、视频或文件，管理员收到后会尽快回复。",
-].join("\n");
 
 const ADMIN_HELP_TEXT = [
+  "/source 参数 名称 - 生成来源链接",
   "机器人管理指令：",
   "",
   "/settings - 打开设置",
@@ -161,6 +159,7 @@ const ADMIN_COMMANDS = [
 ];
 
 const ADMIN_COMMAND_NAMES = new Set([
+  "/source", "/blocked",
   ...ADMIN_COMMANDS.map(item => "/" + item.command),
   // 已移除/合并的旧管理命令，私聊侧同样拦截，不转发给管理员。
   "/autoban", "/autoban_set", "/autoban_reset", "/autoban_on", "/autoban_off", "/spam"
@@ -168,10 +167,10 @@ const ADMIN_COMMAND_NAMES = new Set([
 
 // 命令菜单版本号：改动 USER_COMMANDS / ADMIN_COMMANDS 后改这个值，
 // Worker 下次冷启动时自动重新注册菜单，不用手动跑 /setmenu。
-const MENU_VERSION = "owner-menu-v2";
+const MENU_VERSION = "contact-sources-v9";
 
 const GROUP_COMMANDS = ADMIN_COMMANDS.filter(c => ["ban","unban"].includes(c.command));
-const PRIVATE_COMMANDS = [...USER_COMMANDS, {command:"settings",description:"欢迎语、转发回执与管理工具"},
+const PRIVATE_COMMANDS = [...USER_COMMANDS, {command:"source",description:"配置用户来源链接"}, {command:"settings",description:"欢迎语、转发回执与管理工具"},
   ...ADMIN_COMMANDS.filter(c => !GROUP_COMMANDS.includes(c))];
 const WELCOME = {
   zh:"👋 欢迎联系！请直接发送你的问题，我们会尽快回复。",
@@ -233,7 +232,7 @@ const RETURNING = {
   ar:"👋 أهلًا بعودتك! تم التحقق من حسابك ويمكنك إرسال الرسائل مباشرة.",
   vi:"👋 Chào mừng bạn quay lại! Bạn đã xác minh và có thể nhắn tin ngay."
 };
-const LABEL = {returning:"已验证欢迎语",welcome:"首次欢迎语",ack:"转发回执",verified:"验证成功",blocked:"封禁回执",verify:"验证提示"};
+const LABEL = {returning:"已验证欢迎语",welcome:"首次欢迎语",ack:"转发回执",verified:"验证成功",verify:"验证提示"};
 const LANGUAGE_NAMES = ["简体中文","繁體中文","English","日本語","한국어","Русский","Español","Français","Deutsch","Português","العربية","Tiếng Việt"];
 function uiLanguage(code) {
   return localeKeys(code).find(k=>Object.hasOwn(UI,k)) || "en";
@@ -316,21 +315,273 @@ async function sendReceipt(env,id,code,first=false,ctx) {
     },env)).catch(()=>{}));
   }
 }
+const SOURCE_RE=/^[A-Za-z0-9_-]{1,64}$/;
+async function sourceLabel(env,id) {
+  const tag=await hotGet(env,cardKey(env,id,"source"));
+  if (!tag) return "未携带来源参数";
+  const label=await hotGet(env,"source_label:"+tag);
+  return label ? label+" ("+tag+")" : tag;
+}
+
+async function rememberSource(env,message) {
+  const payload=message.text?.trim().match(/^\/start(?:@\w+)?\s+([a-zA-Z0-9_-]{1,64})$/)?.[1];
+  if (!payload) return;
+  const key=cardKey(env,message.from.id,"source");
+  if (await d1Available(env)) {
+    const result=await env.BOT_DB.prepare("INSERT OR IGNORE INTO hot_kv (key,value,expires_at) VALUES (?,?,NULL)").bind(key,payload).run();
+    return !!result.meta.changes;
+  }
+  if (!await hotGet(env,key)) return hotPut(env,key,payload);
+}
+
+async function sourceSettings(env,say,arg) {
+  const [tag,...words]=arg.trim().split(/\s+/);
+  const label=words.join(" ");
+  const key="source_label:"+tag;
+  const back=settingsBack(null,"source");
+  if (tag) {
+    if (!SOURCE_RE.test(tag) || label.length>64)
+      return say("来源参数限 1–64 位英文字母、数字、下划线和短横线。名称最多 64 字。",back);
+    if (label==="reset") {
+      await hotDelete(env,key);
+      return say("已移除名称。卡片将显示原始参数。",back);
+    }
+    if (label && !await hotPut(env,key,label)) return say("保存失败，请重试。",back);
+    const bot=await tg("getMe",{},env);
+    return say("用户来源 · "+(await hotGet(env,key)||tag)+"\n\nhttps://t.me/"+bot.username+"?start="+tag+"\n\n移除名称 /source "+tag+" reset",back);
+  }
+  const rows=await env.BOT_DB.prepare("SELECT key,value FROM hot_kv WHERE key LIKE 'source\\_label:%' ESCAPE '\\' ORDER BY key LIMIT 30").all();
+  return say(["🔗 用户来源","在私聊发送 /source bio 账号简介 即可生成链接。首次携带的参数会记在用户卡片上。","",...rows.results.map(r=>r.key.slice(13)+" · "+r.value)].join("\n"),settingsBack());
+}
+
+async function appealCard(env,id,code,step,msg=null) {
+  const key=cardKey(env,id,"appeal");
+  const last=JSON.parse(await hotGet(env,key)||"null");
+  const language=code || last?.language || (await getProfile(env,id))?.language || "en";
+  const text=tr(language,step);
+  const markup={inline_keyboard:[]};
+  if (step==="blocked") markup.inline_keyboard.push([{text:"📝 "+tr(language,"appeal"),callback_data:"appeal:start"}]);
+  if (step==="challenge" && selfOrigin) markup.inline_keyboard.push([{text:"🧩 "+tr(language,"slide"),web_app:{url:selfOrigin+"/verify?appeal=1&lang="+uiLanguage(language)}}]);
+  const mid=msg?.message_id || last?.mid;
+  if (mid) {
+    try {
+      await tg("editMessageText",{chat_id:Number(id),message_id:mid,text,reply_markup:markup},env);
+      await hotPut(env,key,JSON.stringify({mid,language,step}));
+      return;
+    } catch(e) {
+      if (/not modified/i.test(e.message)) return;
+      if (!/not found|can't be edited|no text|cannot be edited/i.test(e.message)) throw e;
+    }
+  }
+  const sent=await tg("sendMessage",{chat_id:Number(id),text,reply_markup:markup},env);
+  if (sent?.message_id) await hotPut(env,key,JSON.stringify({mid:sent.message_id,language,step}));
+}
+
 async function notifyBan(env,id,code) {
-  const appeal = await getAppeal(String(id),env);
-  if (["pending","rejected"].includes(appeal?.status))
-    return sendRich(env,id,{text:tr(code,appeal.status)});
-  return sendRich(env,id,await template(env,"blocked",code),{
-    inline_keyboard:[[{text:"📝 "+tr(code,"appeal"),callback_data:"appeal:start"}]]
-  });
+  const appeal=await getAppeal(String(id),env);
+  const flow=await getAppealState(env,String(id));
+  const step=["pending","rejected"].includes(appeal?.status) ? appeal.status :
+    flow==="await_text" ? "explain" : flow==="await_slider" ? "challenge" : "blocked";
+  return appealCard(env,id,code,step);
+}
+
+function topicTitle(user) {
+  return Array.from(user.username ? "@"+user.username :
+    [user.first_name,user.last_name].filter(Boolean).join(" ").trim() || user.display || "访客").slice(0,120).join("");
+}
+
+function cardKey(env,id,key) {
+  return "card:"+routingScope(env)+":"+id+":"+key;
+}
+
+async function cardButtons(env,id,thread,banned=null) {
+  const markup=profileButton(id);
+  const generation=await hotGet(env,cardKey(env,id,"generation")) || "0";
+  const callback=(label,action)=>({text:label,callback_data:"card:"+action+":"+id+":"+generation});
+  const blocked=banned ?? await isBanned(id,env);
+  const link=thread ? {text:"💬 查看聊天",url:"https://t.me/c/"+String(adminChatId(env)).replace(/^-100/,"")+"/"+thread}
+    : callback("💬 查看聊天","chat");
+  markup.inline_keyboard.push([blocked ? callback("解除封禁","unban") : callback("🚫 封禁","ban"),link],
+    [callback("删除该用户","remove")]);
+  return markup;
+}
+
+async function rememberCard(env,id,sent) {
+  if (sent?.message_id) await hotPut(env,cardKey(env,id,"main"),String(sent.message_id));
+}
+
+async function refreshCards(env,id,state,deleted=false) {
+  const thread=state?.topicThreadId;
+  const markup=deleted ? {inline_keyboard:[]} : await cardButtons(env,id,thread,state?.banned);
+  for (const name of ["main","pending"]) {
+    const key=cardKey(env,id,name);
+    const mid=Number(await hotGet(env,key));
+    if (!mid) continue;
+    try {
+      const base={chat_id:adminChatId(env),message_id:mid,reply_markup:markup};
+      if (deleted || (name==="pending" && state?.verified && thread && !state.banned)) {
+        await tg("editMessageText",{...base,text:(deleted?"用户已删除，下次联系需要重新验证。":"✅ 已通过验证，已转入专属话题。")+"\n用户 ID："+id},env);
+      } else await tg("editMessageReplyMarkup",base,env);
+    } catch {}
+    if (deleted || (name==="pending" && thread && state?.verified && !state.banned)) await hotDelete(env,key);
+  }
+}
+
+async function spamTopic(env) {
+  const key="spam_forum:"+routingScope(env);
+  const existing=Number(await hotGet(env,key));
+  if (existing) return existing;
+  if (!await d1Available(env)) throw new Error("D1 unavailable");
+  const lock=key+":creating";
+  const now=Date.now();
+  const result=await env.BOT_DB.prepare(
+    "INSERT INTO hot_kv (key,value,expires_at) VALUES (?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, expires_at=excluded.expires_at WHERE hot_kv.expires_at <= ?"
+  ).bind(lock,"1",now+20000,now).run();
+  if (!result.meta.changes) {
+    for(let i=0;i<20;i++){
+      await new Promise(r=>setTimeout(r,250));
+      const found=Number(await hotGet(env,key));
+      if(found) return found;
+    }
+    throw new Error("Spam topic creation pending");
+  }
+  try {
+    const fresh=Number(await hotGet(env,key));
+    if(fresh) return fresh;
+    const topic=await tg("createForumTopic",{chat_id:adminChatId(env),name:"垃圾消息"},env);
+    if (!await hotPut(env,key,String(topic.message_thread_id))) throw new Error("Spam topic storage failed");
+    return Number(topic.message_thread_id);
+  } finally { await hotDelete(env,lock); }
+}
+
+async function logIntercept(message,env,reason,pending=false) {
+  const id=String(message.from.id);
+  const key=cardKey(env,id,"pending");
+  const chat_id=adminChatId(env);
+  try {
+    const send=async thread=>{
+      let mid=Number(await hotGet(env,key));
+      const body={chat_id,message_thread_id:thread};
+      if (!mid || !pending) {
+        const state=await loadUserState(env,id);
+        const info=[pending?"⏳ 尚未通过验证":"🛑 已拦截 · "+reason,
+          "昵称："+displayName(message.from),"用户名："+usernameText(message.from),
+          "用户 ID："+id,"用户语言："+languageLabel(message.from),"用户来源："+await sourceLabel(env,id)].join("\n");
+        const card=await tg("sendMessage",{...body,text:info,reply_markup:await cardButtons(env,id,state?.topicThreadId,state?.banned)},env);
+        mid=card.message_id;
+        if (pending || !state?.topicThreadId) await hotPut(env,key,String(mid));
+      }
+      if (message.message_id && !/^\/start(?:@\w+)?(?:\s|$)/i.test(message.text || "")) {
+        const reply_parameters={message_id:mid,allow_sending_without_reply:true};
+        try {
+          await tg("copyMessage",{...body,from_chat_id:message.chat.id,message_id:message.message_id,reply_parameters},env);
+        } catch {
+          await tg("sendMessage",{...body,reply_parameters,text:message.text || message.caption || "原消息无法复制"},env);
+        }
+      }
+    };
+    const thread=await spamTopic(env);
+    try { await send(thread); }
+    catch(e) {
+      if (isMissingTopicError(e)) {
+        await hotDelete(env,"spam_forum:"+routingScope(env));
+        await hotDelete(env,key);
+        await send(await spamTopic(env));
+      } else if (isTopicClosedError(e)) {
+        await tg("reopenForumTopic",{chat_id,message_thread_id:thread},env);
+        await send(thread);
+      } else throw e;
+    }
+  } catch(e) { console.warn("Spam topic unavailable",e.message); }
+}
+
+async function resetContact(env,id,state) {
+  const nonce=await hotGet(env,"vchal_user:"+id);
+  for(const k of ["source","appeal","title"]) await hotDelete(env,cardKey(env,id,k));
+  await deleteVerifyPrompts(id,env);
+  await unbanUser(id,env,state);
+  await clearSpamState(id,env,state);
+  const profile=await getProfile(env,id,state);
+  const keys=["verified:","profile:","user_topic:","aswhite:","appeal_state:"].map(p=>p+id);
+  if (profile?.username && await env.BOT_DATA.get("username:"+profile.username.toLowerCase())===id)
+    keys.push("username:"+profile.username.toLowerCase());
+  const thread=state?.topicThreadId;
+  if (thread) {
+    await hotDelete(env,"bound_topic:"+routingScope(env)+":"+thread);
+    keys.push("topic_user:"+thread);
+  }
+  for (const key of keys) await env.BOT_DATA.delete(key);
+  for (const prefix of ["vprompt:","vquiz:","vchal_user:","vfail:","vcool:","await_first:","aswarn:","vhold:"+routingScope(env)+":"])
+    await hotDelete(env,prefix+id);
+  if (nonce) await hotDelete(env,"vchal:"+nonce);
+  if (!await updateUserState(env,id,{verified:false,profile:null,username:"",topicThreadId:null,topicClosed:false,banned:false,aswhite:false,kvBackfilled:true},state))
+    throw new Error("User reset failed");
+  await hotPut(env,cardKey(env,id,"generation"),Date.now().toString(36));
+  await refreshCards(env,id,state,true);
+}
+
+async function contactAction(query,env,answer) {
+  const [,action,id,gen]=query.data.split(":");
+  const msg=query.message;
+  if (msg?.chat?.id!==adminChatId(env) || !isOwner(query.from.id,env) || !/^[1-9]\d*$/.test(id))
+    return answer("仅限机器人所有者操作。");
+  if (gen!==(await hotGet(env,cardKey(env,id,"generation")) || "0"))
+    return answer("这张卡片已失效。");
+  const state=await loadUserState(env,id);
+  const base={chat_id:msg.chat.id,message_id:msg.message_id};
+  const edit=reply_markup=>tg("editMessageReplyMarkup",{...base,reply_markup},env);
+  if (action==="chat") {
+    if (!state?.topicThreadId) return answer("用户通过验证后才会创建聊天话题。");
+    await edit(await cardButtons(env,id,state.topicThreadId,state.banned));
+    return answer("请再次点击查看聊天。");
+  }
+  if (action==="remove") {
+    if (!await hotPut(env,cardKey(env,id,"confirm:"+msg.message_id),"1",300)) return answer("请重试。");
+    await answer();
+    return edit({inline_keyboard:[[
+      {text:"确认删除并重置验证",callback_data:"card:delete:"+id+":"+gen},
+      {text:"取消",callback_data:"card:cancel:"+id+":"+gen}
+    ]]});
+  }
+  if (action==="delete") {
+    if (!await hotGet(env,cardKey(env,id,"confirm:"+msg.message_id))) return answer("确认已过期，请重试。");
+    await resetContact(env,id,state);
+    await answer("用户已删除，下次联系需要重新验证。");
+    return tg("editMessageText",{...base,text:"用户已删除，下次联系需要重新验证。\n用户 ID："+id,reply_markup:{inline_keyboard:[]}},env).catch(()=>{});
+  }
+  if (action==="cancel") await hotDelete(env,cardKey(env,id,"confirm:"+msg.message_id));
+  if (action==="ban") {
+    await banUser(id,{reason:"所有者在用户卡片封禁",source:"manual"},env,state);
+    await notifyBan(env,id,state?.profile?.language).catch(()=>{});
+  } else if (action==="unban") await unbanUser(id,env,state);
+  else if (action!=="cancel") return answer();
+  await refreshCards(env,id,state).catch(()=>{});
+  await answer(action==="ban"?"已封禁":action==="unban"?"已解封":"已取消");
+  await edit(await cardButtons(env,id,state?.topicThreadId,action==="ban" || (action==="cancel" && state?.banned))).catch(()=>{});
+}
+
+async function pendingContact(message,env,state) {
+  const saved = await saveProfile(message.from,env,state);
+  if (saved.isNew) await hotPut(env,"await_first:"+message.from.id,"1");
+  await logIntercept(message,env,"待验证",true);
+}
+
+async function renameTopic(env,id,thread,user) {
+  const key=cardKey(env,id,"title");
+  const name=topicTitle(user);
+  if (await hotGet(env,key)===name) return;
+  try { await tg("editForumTopic",{chat_id:adminChatId(env),message_thread_id:thread,name},env); }
+  catch(e) { if (!/not modified|NOT_MODIFIED/i.test(e.message)) return; }
+  await hotPut(env,key,name);
 }
 
 const PANEL = [
   [{text:"👋 首次欢迎语",callback_data:"cfg:welcome"},{text:"👋 已验证欢迎语",callback_data:"cfg:returning"}],
   [{text:"🧩 验证提示",callback_data:"cfg:verify"},{text:"💬 转发回执",callback_data:"cfg:ack"}],
-  [{text:"✅ 验证成功",callback_data:"cfg:verified"},{text:"🚫 封禁回执",callback_data:"cfg:blocked"}],
+  [{text:"✅ 验证成功",callback_data:"cfg:verified"}],
   [{text:"📊 统计",callback_data:"cfg:stats"},{text:"🛡 反广告",callback_data:"cfg:antispam"}],
   [{text:"屏蔽词",callback_data:"cfg:words"},{text:"封禁名单",callback_data:"cfg:banned"}],
+  [settingButton("🔗 用户来源","source")],
   [{text:"全部管理命令",callback_data:"cfg:help"}]
 ];
 function settingButton(text, route) {
@@ -410,11 +661,12 @@ async function privateSettings(message, env, cmd, arg, authorized=false) {
   const card = message.settingsCardId;
   await removePreview(env,id,card);
   const say = (text, markup, entities) => settingsCard(env,id,card,text,markup,entities);
+
   const prompt = message.reply_to_message;
   const legacyEdit = prompt?.from?.is_bot && prompt.text?.startsWith("⚙️ 编辑");
   const setting = cmd.startsWith("/") && Object.hasOwn(LABEL,cmd.slice(1));
   if (!isOwner(id,env)) return true;
-  if (!authorized && !legacyEdit && !setting && !["/settings","/help"].includes(cmd) && !ADMIN_COMMAND_NAMES.has(cmd)) return false;
+  if (!authorized && !legacyEdit && !setting && !["/settings","/help","/source"].includes(cmd) && !ADMIN_COMMAND_NAMES.has(cmd)) return false;
   if (!authorized && !await isGroupAdmin(message,env)) return true;
   const key = "settings_input:"+id;
   if (legacyEdit || (!card && (!cmd.startsWith("/") || cmd==="/cancel"))) {
@@ -452,6 +704,7 @@ async function privateSettings(message, env, cmd, arg, authorized=false) {
     if (activeInput.card!==card) await removePreview(env,id,activeInput.card);
     await hotDelete(env,key);
   }
+  if (cmd==="/source") return sourceSettings(env,say,arg);
   if (cmd==="/settings") {
     if (!card) await tg("setMyCommands",{commands:PRIVATE_COMMANDS,scope:{type:"chat",chat_id:id}},env).catch(()=>{});
     return say("⚙️ 机器人设置\n\n选择要修改的内容。欢迎语、验证和回执可按语言单独设置。\n封禁和解封请在管理群操作。",{inline_keyboard:PANEL});
@@ -557,6 +810,16 @@ async function ensureMenuRegistered(env) {
     const current = await env.BOT_DATA.get(key);
     if (current === MENU_VERSION) return;
     await registerCommands(env);
+    // Retire only stock profile text. BotFather owns all future edits.
+    if (await env.BOT_DATA.get(key+":botfather")!=="1") {
+      const about=await tg("getMyShortDescription",{},env);
+      const details=await tg("getMyDescription",{},env);
+      if (about.short_description==="直接发消息联系管理员。")
+        await tg("setMyShortDescription",{short_description:""},env);
+      if (details.description==="你好！请直接发送文字、图片、视频或文件，管理员收到后会尽快回复。")
+        await tg("setMyDescription",{description:""},env);
+      await env.BOT_DATA.put(key+":botfather","1");
+    }
     await env.BOT_DATA.put(key, MENU_VERSION);
   } catch (e) {
     console.error("ensureMenuRegistered failed:", e?.message || String(e));
@@ -580,9 +843,7 @@ async function registerCommands(env) {
     }
   }
 
-  // 机器人说明一律用简体中文。
-  await tg("setMyShortDescription", { short_description: "直接发消息联系管理员。" }, env);
-  await tg("setMyDescription", { description: USER_HELP_TEXT }, env);
+
   return { userCommands: USER_COMMANDS.length, adminCommands: PRIVATE_COMMANDS.length };
 }
 
@@ -631,7 +892,7 @@ export default {
     if (request.method === "GET" && url.pathname === "/debug") {
       return Response.json({
         worker: "telegram-two-way-bot",
-        version: "owner-binding-v7",
+        version: "moderation-v9",
         hasBotToken: Boolean(env.BOT_TOKEN),
         hasAdminChatId: Boolean(env.ADMIN_CHAT_ID),
         hasWebhookSecret: Boolean(env.WEBHOOK_SECRET),
@@ -689,7 +950,7 @@ export default {
     if (!webhookEnsured) {
       webhookEnsured = await ensureWebhook(env);
       await ensureMenuRegistered(env);
-      await ensureDefaultWords(env);
+      if (ctx?.waitUntil) ctx.waitUntil(spamTopic(env).catch(()=>console.warn("Unable to initialize moderation topic")));
     }
 
     let update;
@@ -1289,11 +1550,7 @@ async function saveProfile(user, env, state = null) {
 // 用户主页按钮：tg://user?id= 链接按用户 ID 打开主页，
 // 没有设置 @用户名的用户也能点开（t.me 链接对这类用户不存在）。
 function profileButton(userId) {
-  return {
-    inline_keyboard: [[
-      { text: "👤 查看用户主页", url: `tg://user?id=${userId}` }
-    ]]
-  };
+  return {inline_keyboard:[[{text:"👤 查看用户主页",url:"tg://user?id="+userId}]]};
 }
 
 async function getTopicForUser(userId,user,env,state=null) {
@@ -1337,16 +1594,14 @@ async function createUserTopic(userId, user, env, state = null) {
   }
   const key = `user_topic:${userId}`;
 
-  const title = `${displayName(user)} · ${userId}`.slice(0, 120);
+  const title = topicTitle(user);
   const info = [
     "📩 新用户会话",
     `昵称：${displayName(user)}`,
     `用户名：${usernameText(user)}`,
     `用户 ID：${userId}`,
     `用户语言：${languageLabel(user)}`,
-    "",
-    "直接在本话题内回复，即可发送给用户。",
-    "机器人所有者可在话题内使用 /ban、/unban，私聊使用 /settings。"
+    "用户来源："+await sourceLabel(env,userId)
   ].join("\n");
 
   // 建一个新话题、保存映射并发送资料卡，返回话题 ID 与发卡结果。
@@ -1375,6 +1630,7 @@ async function createUserTopic(userId, user, env, state = null) {
     await updateUserState(env, userId,
       { topicThreadId: Number(topic.message_thread_id) }, state);
     const card = await sendTopicInfoCard(userId, info, env, topic.message_thread_id);
+    await hotPut(env,cardKey(env,userId,"title"),title);
     return { threadId: topic.message_thread_id, card };
   };
 
@@ -1405,12 +1661,13 @@ async function sendTopicInfoCard(userId, info, env, threadId) {
   let lastError = null;
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      await tg("sendMessage", {
+      const sent = await tg("sendMessage", {
         chat_id: adminChatId(env),
         message_thread_id: threadId,
         text: info,
-        reply_markup: profileButton(userId)
+        reply_markup: await cardButtons(env,userId,threadId)
       }, env);
+      await rememberCard(env,userId,sent);
       return { ok: true };
     } catch (e) {
       lastError = e;
@@ -1425,15 +1682,17 @@ async function updateTopicProfile(userId, profile, threadId, env) {
     "🔄 用户资料更新",
     `昵称：${profile.display}`,
     `用户名：${profile.username ? "@" + profile.username : "未设置"}`,
-    `用户 ID：${userId}`
+    `用户 ID：${userId}`, "用户语言："+(profile.language||"未提供"), "用户来源："+await sourceLabel(env,userId)
   ].join("\n");
 
-  await tg("sendMessage", {
+  await renameTopic(env,userId,threadId,profile);
+  const sent = await tg("sendMessage", {
     chat_id: adminChatId(env),
     message_thread_id: threadId,
     text,
-    reply_markup: profileButton(userId)
+    reply_markup: await cardButtons(env,userId,threadId)
   }, env);
+  await rememberCard(env,userId,sent);
 }
 
 // ---------- 话题失效自愈 ----------
@@ -1917,6 +2176,7 @@ async function antispamBan(message, platforms, env, state = null) {
   }, env, state);
   await hotDelete(env, `vhold:${routingScope(env)}:${userId}`);
   if (state) state.heldRaw = null;
+  await logIntercept(message,env,"反广告平台 · "+platforms.join("、"));
   await notifyBan(env,userId,message.from.language_code);
 }
 
@@ -2470,6 +2730,19 @@ const VERIFY_PAGE_HTML = `<!DOCTYPE html>
 <script>
 (function () {
   var tg = window.Telegram && window.Telegram.WebApp;
+  var userLanguage = tg && tg.initDataUnsafe && tg.initDataUnsafe.user && tg.initDataUnsafe.user.language_code;
+  if (userLanguage) {
+    var locationUrl = new URL(window.location.href);
+    var lang = userLanguage.toLowerCase().replaceAll("_","-");
+    if (/^zh-(tw|mo|hk|hant)/.test(lang)) lang="zh-hant";
+    else lang=lang.split("-")[0];
+    if (!["zh","zh-hant","en","ja","ko","ru","es","fr","de","pt","ar","vi"].includes(lang)) lang="en";
+    if (locationUrl.searchParams.get("lang")!==lang) {
+      locationUrl.searchParams.set("lang",lang);
+      window.location.replace(locationUrl.href);
+      return;
+    }
+  }
   var initData = tg ? (tg.initData || "") : "";
   var stage = document.getElementById("stage");
   var bg = document.getElementById("bg");
@@ -3109,11 +3382,15 @@ async function completeVerification(userId, env, ctx, extraMsgs = [], state = nu
   // Replace the welcome first. A Telegram edit failure must not lose held messages.
   try { await showVerified(env,userId,code,original); }
   catch { console.warn("Unable to update verification message"); }
+  if (!state?.heldRaw && state?.profile) {
+    const p=state.profile;
+    await getTopicForUser(userId,{id:Number(userId),first_name:p.firstName,last_name:p.lastName,username:p.username,language_code:code},env,state);
+  }
   const delivered = await replayHeldMessages(userId, env, state);
-  // 回放中触发自动封禁：封禁提醒已按静默设置处理，这里不再发
   // 「验证通过、消息已转发」的成功通知。
   const fresh = await loadUserState(env, userId);
   if (fresh ? fresh.banned : await isBanned(userId, env)) return;
+  await refreshCards(env,userId,fresh).catch(()=>{});
   const stillHeld = state && state.heldRaw !== undefined
     ? state.heldRaw : await hotGet(env, `vhold:${routingScope(env)}:${userId}`);
   if (delivered) await sendReceipt(env,userId,code,true,ctx);
@@ -3145,6 +3422,8 @@ async function sendChatQuiz(userId, chatId, env, code) {
     }
   }, env);
   if (sent && sent.message_id) {
+    record.mid=sent.message_id;
+    await hotPut(env,"vquiz:"+userId,JSON.stringify(record),360);
     await hotPut(env, `vquiz_msgs:${userId}`,
       JSON.stringify([{ chat_id: chatId, message_id: sent.message_id, ts: Date.now() }]),
       7 * 24 * 3600);
@@ -3175,7 +3454,7 @@ async function handleCallbackQuery(query, env, ctx) {
   const chat = query.message?.chat;
   const messageId = query.message?.message_id;
   const data = query.data || "";
-  const code = query.from?.language_code;
+  const code = query.from?.language_code || (chat?.type==="private" ? (await getProfile(env,userId))?.language : "en");
   const answer = async (text) => {
     try {
       await tg("answerCallbackQuery", {
@@ -3184,13 +3463,17 @@ async function handleCallbackQuery(query, env, ctx) {
       }, env);
     } catch {}
   };
+  if (data.startsWith("card:")) {
+    try { return await contactAction(query,env,answer); }
+    catch { return answer("操作未完成，请检查机器人权限后重试。"); }
+  }
   if (data.startsWith("cfg:")) {
     if (chat?.type !== "private" || chat.id !== query.from.id || !await isGroupAdmin(query,env))
       return answer("仅限机器人所有者私聊操作。");
     await answer();
     const text = "/" + data.slice(4);
     const [cmd,...args] = text.split(" ");
-    if (cmd==="/start" || (!Object.hasOwn(LABEL,cmd.slice(1)) && !ADMIN_COMMAND_NAMES.has(cmd) && !["/settings","/help"].includes(cmd))) return;
+    if (cmd==="/start" || (!Object.hasOwn(LABEL,cmd.slice(1)) && !ADMIN_COMMAND_NAMES.has(cmd) && !["/settings","/help","/source"].includes(cmd))) return;
     await privateSettings({chat,from:query.from,text,settingsCardId:messageId},env,cmd,args.join(" "),true);
     return;
   }
@@ -3286,34 +3569,34 @@ async function handleCallbackQuery(query, env, ctx) {
     return;
   }
   if (data === "appeal:start") {
+    if (chat?.type==="private") {
+      const active=JSON.parse(await hotGet(env,cardKey(env,userId,"appeal"))||"null");
+      if (active && active.mid!==messageId) return answer(tr(code,"expired"));
+    }
     if (!chat || chat.type !== "private") {
       await answer();
       return;
     }
     if (!(await isBanned(userId,env)) && !(await isTopicClosed(userId,env))) {
-      await answer(tr(code,"approved"));
+      await answer(); await appealCard(env,userId,code,"approved",query.message);
       return;
     }
     const appeal = await getAppeal(userId, env);
     if (appeal?.status === "pending") {
-      await answer(tr(code,"pending"));
+      await answer(); await appealCard(env,userId,code,"pending",query.message);
       return;
     }
     if (appeal?.status === "rejected") {
-      await answer(tr(code,"rejected"));
+      await answer(); await appealCard(env,userId,code,"rejected",query.message);
       return;
+    }
+    if (await getAppealState(env,userId)==="await_text") {
+      await answer();
+      return appealCard(env,userId,code,"explain",query.message);
     }
     await setAppealState(env, userId, "await_slider");
     await answer();
-    await tg("sendMessage", {
-      chat_id: chat.id,
-      text: tr(code,"challenge"),
-      reply_markup: selfOrigin ? {
-        inline_keyboard: [[
-          { text:"🧩 "+tr(code,"slide"), web_app:{url:selfOrigin+"/verify?appeal=1&lang="+uiLanguage(code)} }
-        ]]
-      } : undefined
-    }, env);
+    await appealCard(env,userId,code,"challenge",query.message);
     return;
   }
   if (data.startsWith("appeal:ok:") || data.startsWith("appeal:no:")) {
@@ -3330,11 +3613,15 @@ async function handleCallbackQuery(query, env, ctx) {
       await answer("这条申请已处理或不存在。");
       return;
     }
-    if (approved) await unbanUser(targetId,env);
+    if (approved) {
+      await unbanUser(targetId,env);
+      await markVerified(env,targetId);
+    }
     appeal.status = approved ? "approved" : "rejected";
     appeal.decidedAt = Date.now();
     await saveAppeal(targetId, appeal, env);
     await setAppealState(env, targetId, null);
+    await refreshCards(env,targetId,await loadUserState(env,targetId)).catch(()=>{});
     await answer(approved ? "已通过解封。" : "已驳回，继续封禁。");
     if (messageId && query.message?.text) {
       try {
@@ -3348,10 +3635,7 @@ async function handleCallbackQuery(query, env, ctx) {
       }
     }
     try {
-      await tg("sendMessage", {
-        chat_id: Number(targetId),
-        text: tr((await getProfile(env,targetId))?.language,approved ? "approved":"rejected")
-      }, env);
+      await appealCard(env,targetId,null,approved?"approved":"rejected");
     } catch {}
     return;
   }
@@ -3394,6 +3678,7 @@ async function handleCallbackQuery(query, env, ctx) {
       return;
     }
     const record = JSON.parse(raw);
+    if (record.mid && record.mid!==messageId) return answer(tr(code,"expired"));
     if (Date.now() > record.exp) {
       await hotDelete(env, `vquiz:${userId}`);
       await answer(tr(code,"expired"));
@@ -3423,7 +3708,7 @@ async function handleCallbackQuery(query, env, ctx) {
       return;
     }
     const question = makeQuizQuestion();
-    const next = { correct: question.correct, fails: record.fails, exp: record.exp };
+    const next = { correct: question.correct, fails: record.fails, exp: record.exp, mid:messageId };
     await hotPut(env, `vquiz:${userId}`, JSON.stringify(next), 360);
       await answer(tr(code,"wrong"));
     if (messageId) {
@@ -3449,7 +3734,7 @@ async function handleVerifyChallenge(request, env) {
   if (!user) return Response.json({ ok: false, error: "unauthorized" }, { status: 401 });
   const userId = String(user.id);
   const state = await loadUserState(env, userId);
-  if (await isBanned(userId, env, state)) {
+  if (await isBanned(userId,env,state) || await isTopicClosed(userId,env,state)) {
     // 反广告申诉人就是被封状态，滑动验证是申诉前置步骤，放行拿题。
     const appealState = await getAppealState(env, userId, state);
     if (appealState !== "await_slider") {
@@ -3511,7 +3796,8 @@ async function handleVerifySubmit(request, env, ctx) {
   const raw = nonce ? await hotGet(env, `vchal:${nonce}`) : null;
   if (!raw) return Response.json({ ok: false, error: "expired" });
   const record = JSON.parse(raw);
-  if (record.userId !== userId || Date.now() > record.exp) {
+  if (record.userId !== userId || Date.now() > record.exp ||
+      (await hotGet(env,"vchal_user:"+userId))!==nonce) {
     return Response.json({ ok: false, error: "expired" });
   }
   const x = Number(body?.x);
@@ -3535,16 +3821,13 @@ async function handleVerifySubmit(request, env, ctx) {
   const state = await loadUserState(env, userId);
   // 申诉滑动验证通过：推进到提交说明一步，不走普通验证收尾
   // （普通收尾对封禁用户只会回一句无法发送）。
-  if (await isBanned(userId,env,state) && (await getAppealState(env,userId,state)) === "await_slider") {
+  if ((await isBanned(userId,env,state) || await isTopicClosed(userId,env,state)) && (await getAppealState(env,userId,state)) === "await_slider") {
     await setAppealState(env, userId, "await_text", state);
-    await markVerified(env, userId, state);
     await deleteVerifyPrompts(userId, env);
-    await tg("sendMessage", {
-      chat_id: Number(userId),
-      text: tr(user.language_code,"explain")
-    }, env);
+    await appealCard(env,userId,user.language_code,"explain");
     return Response.json({ ok: true });
   }
+  if (await isBanned(userId,env,state) || await isTopicClosed(userId,env,state)) return Response.json({ok:false,error:"banned"},{status:403});
   await completeVerification(userId, env, ctx, [], state,user.language_code);
   return Response.json({ ok: true });
 }
@@ -3559,6 +3842,7 @@ async function processUserMessage(message, env, opts = {}) {
   // 已封禁直接丢弃：验证回放时前一条触发自动封禁，后面的扣留
   // 消息不能再被转发进管理群（state 共享，banUser 会同步标记）。
   if (await isBanned(userId, env, state)) return;
+  if (!await isVerified(userId,env,state)) throw new Error("Verification required");
 
   const saved = await saveProfile(message.from, env, state);
   const text = message.text || message.caption || "";
@@ -3573,26 +3857,14 @@ async function processUserMessage(message, env, opts = {}) {
       text,
       source: "autoban"
     }, env, state);
-    if (await getSilentBanEnabled(env)) return;
-
-    const threadId = await getTopicForUser(userId, message.from, env, state);
-    await notifyBan(env,userId,message.from.language_code);
-    await withTopicRetry(userId, message.from, env, threadId, tid =>
-      tg("sendMessage", {
-        chat_id: adminId,
-        message_thread_id: tid,
-        text: [
-          "🚫 用户已触发自动封禁",
-          `命中关键词：${blocked}`,
-          `用户 ID：${userId}`,
-          `私聊查看原文：/banned ${userId}`
-        ].join("\n")
-      }, env), state
-    );
+    await logIntercept(message,env,"屏蔽词 · "+blocked);
+    await refreshCards(env,userId,state).catch(()=>{});
+    if (!await getSilentBanEnabled(env)) await notifyBan(env,userId,message.from.language_code);
     return;
   }
 
   let threadId = await getTopicForUser(userId, message.from, env, state);
+  if (!saved.changed) await renameTopic(env,userId,threadId,message.from);
 
   if (!saved.isNew && saved.changed) {
     // 资料更新卡片：话题失效则重建后重发。
@@ -3608,6 +3880,7 @@ async function processUserMessage(message, env, opts = {}) {
   if (!opts.skipAck) {
     const spam = await recordSpamMessage(userId, env, state);
     if (spam.muted) {
+      await logIntercept(message,env,"刷屏禁言");
       await tg("sendMessage", {
         chat_id: message.chat.id,
         text: spam.config.muteMs > 0
@@ -3714,11 +3987,12 @@ async function handlePrivateBlock(event,env) {
   await tg("sendMessage",body,env);
 }
 
-async function startTopic(message,env,state) {
+async function startTopic(message,env,state,newSource=false) {
   const id = String(message.from.id);
   if (state?.topicThreadId) {
     const saved=await saveProfile(message.from,env,state);
-    if (saved.changed && !saved.isNew) await updateTopicProfile(id,saved.profile,state.topicThreadId,env);
+    if ((saved.changed && !saved.isNew) || newSource) await updateTopicProfile(id,saved.profile,state.topicThreadId,env);
+    else await renameTopic(env,id,state.topicThreadId,message.from);
     return;
   }
   const saved=await saveProfile(message.from,env,state);
@@ -3741,6 +4015,10 @@ async function handleMessage(message, env, ctx) {
   if (message.chat?.type !== "private") return;
 
   const userId = String(message.from.id);
+  if (!message.from.language_code) {
+    const fallback=(await getProfile(env,userId))?.language;
+    if (fallback) message.from={...message.from,language_code:fallback};
+  }
 
   const [token,...args] = (message.text || "").trim().split(/\s+/);
   const cmd = token.split("@")[0].toLowerCase();
@@ -3761,13 +4039,20 @@ async function handleMessage(message, env, ctx) {
   }
   if (cmd === "/start") {
     const state = await loadUserState(env,userId);
-    if (await isBanned(userId,env,state) || await isTopicClosed(userId,env,state))
+    const newSource=await rememberSource(env,message);
+    if (await isBanned(userId,env,state) || await isTopicClosed(userId,env,state)) {
+      await logIntercept(message,env,"已封禁");
       return notifyBan(env,userId,message.from.language_code);
+    }
     const verified = await isVerified(userId,env,state);
     const greetingTask = verified
       ? template(env,"returning",message.from.language_code).then(item=>sendRich(env,userId,item))
       : sendVerifyPrompt(message,env,true);
-    await Promise.all([greetingTask,startTopic(message,env,state).catch(e=>console.warn("Start card unavailable",e.message))]);
+    if (verified) {
+      await Promise.all([greetingTask,startTopic(message,env,state,newSource).catch(()=>console.warn("Topic unavailable"))]);
+    } else {
+      await Promise.all([greetingTask, pendingContact(message,env,state)]);
+    }
     return;
   }
   if (ADMIN_COMMAND_NAMES.has(cmd) || ["/settings","/help","/cancel"].includes(cmd) ||
@@ -3781,8 +4066,10 @@ async function handleMessage(message, env, ctx) {
   const banned = await isBanned(userId,env,state) || await isTopicClosed(userId,env,state);
   // 解封申诉说明捕获：滑动验证已通过、正在等说明时，
   // 用户发的文字就是申诉说明，转发管理群等管理员按钮审核。
+  if (banned && (await getAppealState(env,userId,state))==="await_text" && !message.text?.trim()) return appealCard(env,userId,message.from.language_code,"explain");
   if (banned && message.text &&
       (await getAppealState(env, userId, state)) === "await_text") {
+    if (message.text.trim().startsWith("/")) return appealCard(env,userId,message.from.language_code,"explain");
     const explanation = message.text.trim().slice(0, 1000);
     const info = await getBanInfo(userId, env);
     const platforms = (info?.reason || "").match(/（(.+)）/)?.[1] || "";
@@ -3816,15 +4103,18 @@ async function handleMessage(message, env, ctx) {
       }, env);
     } catch (e) {
       await saveAppeal(userId,{...request,status:"retry"},env);
-      await sendRich(env,userId,{text:tr(message.from.language_code,"retry")});
+      await appealCard(env,userId,message.from.language_code,"explain");
       return;
     }
     await setAppealState(env,userId,null,state);
-    await sendRich(env,userId,{text:tr(message.from.language_code,"pending")});
+    await appealCard(env,userId,message.from.language_code,"pending");
     return;
   }
 
-  if (banned) return notifyBan(env,userId,message.from.language_code);
+  if (banned) {
+    await logIntercept(message,env,"已封禁");
+    return notifyBan(env,userId,message.from.language_code);
+  }
 
   // 反广告平台检查：宽松/标准只查未验证的新用户（首次联系），
   // 严格连已验证老用户也查（结果有缓存，不会每条都问平台）。
@@ -3850,12 +4140,14 @@ async function handleMessage(message, env, ctx) {
 
   // 刷屏禁言中：消息静默丢弃（不转发、不回复，避免越回越刷）。
   if (await isMuted(userId, env, state)) {
+    await logIntercept(message,env,"禁言中");
     return;
   }
 
   // 真人验证闸门：未验证（新老用户一视同仁）的消息先扣下，只发验证
   // 提示；通过验证后由回放逻辑走 processUserMessage 补转发。
   if (!(verifiedKnown ?? await isVerified(userId, env, state))) {
+    await pendingContact(message,env,state);
     await holdMessage(message, env, state);
     await sendVerifyPrompt(message, env);
     return;
@@ -3926,6 +4218,7 @@ async function handleAdminMessage(message, env) {
   }
   const threadId = message.message_thread_id || null;
   const text = message.text || "";
+  if (threadId && Number(await hotGet(env,"spam_forum:"+routingScope(env)))===Number(threadId) && !text.startsWith("/")) return;
 
   // 关键修复：先处理管理命令，不再因 General 没有 topic_user 映射而直接 return。
   if (text.startsWith("/")) {
@@ -3937,6 +4230,7 @@ async function handleAdminMessage(message, env) {
   if (!threadId || !message.message_id) return;
 
   const userId = await getTopicUser(env, threadId);
+  if (userId && !await isVerified(userId,env)) return;
   if (!userId) return;
 
   // 管理员在话题里引用了某条消息时，把它解析成用户侧对应的消息 id，
@@ -4119,6 +4413,7 @@ async function handleAdminCommand(message, text, env) {
         source: "manual"
       }, env);
       const profile = await getProfile(env,targetId);
+      await refreshCards(env,targetId,await loadUserState(env,targetId)).catch(()=>{});
       if (profile) await notifyBan(env,targetId,profile.language).catch(()=>{});
       let label = `用户 ID：${targetId}`;
       if (profile) {
@@ -4131,6 +4426,7 @@ async function handleAdminCommand(message, text, env) {
       await reply(`🚫 已封禁用户\n${label}`);
     } else {
       await unbanUser(targetId, env);
+      await refreshCards(env,targetId,await loadUserState(env,targetId)).catch(()=>{});
       await reply(`✅ 已解除用户 ${targetId} 的封禁。`);
     }
     return true;
@@ -4175,7 +4471,7 @@ async function handleAdminCommand(message, text, env) {
       `封禁时间：${info ? formatBanTime(info.time) : "无记录（记录功能上线前封禁）"}`,
       `封禁原因：${info?.reason || "无记录（记录功能上线前封禁）"}`,
       `当时原文：${original}`
-    ].join("\n"), profileButton(targetId));
+    ].join("\n"), await cardButtons(env,targetId,(await loadUserState(env,targetId))?.topicThreadId,true));
     return true;
   }
 
