@@ -1006,7 +1006,7 @@ export default {
     if (request.method === "GET" && url.pathname === "/debug") {
       return Response.json({
         worker: "telegram-two-way-bot",
-        version: "restore-topic-v14",
+        version: "parallel-forward-v15",
         hasBotToken: Boolean(env.BOT_TOKEN),
         hasAdminChatId: Boolean(env.ADMIN_CHAT_ID),
         hasWebhookSecret: Boolean(env.WEBHOOK_SECRET),
@@ -3920,9 +3920,11 @@ async function processUserMessage(message, env, opts = {}) {
   if (await isBanned(userId, env, state)) return;
   if (!await canChat(userId,env,state)) throw new Error("Verification required");
 
-  const saved = await saveProfile(message.from, env, state);
   const text = message.text || message.caption || "";
-  const blocked = await containsBlockedWord(text, env);
+  const [saved,blocked] = await Promise.all([
+    saveProfile(message.from, env, state),
+    containsBlockedWord(text, env)
+  ]);
 
   // 过滤开启时命中屏蔽词即封禁，先于建话题处理：
   // 静默封禁开启时不建话题、不发新用户卡、两边都不提醒，
@@ -4034,10 +4036,11 @@ async function processUserMessage(message, env, opts = {}) {
   }
 
   // 记录原消息与话题副本的对应关系，供编辑同步查找（见 handleEditedMessage）。
-  await linkMessages(env, message.chat.id, message.message_id, adminId, copied?.message_id);
-
+  const [,awaitingFirst] = await Promise.all([
+    linkMessages(env, message.chat.id, message.message_id, adminId, copied?.message_id),
+    hotGet(env,"await_first:"+userId).catch(()=>null)
+  ]);
   try {
-    const awaitingFirst = await hotGet(env,"await_first:"+userId);
     if (awaitingFirst) await hotPut(env,"await_first:"+userId,"",60);
     await sendReceipt(env,userId,message.from.language_code,saved.isNew || !!awaitingFirst,opts.ctx);
   } catch { console.warn("Receipt unavailable after forwarding"); }
@@ -4095,7 +4098,10 @@ async function handleMessage(message, env, ctx) {
 
   const [token,...args] = (message.text || "").trim().split(/\s+/);
   const cmd = token.split("@")[0].toLowerCase();
-  const admin = await privateRole(message.from.id,env);
+  const [admin,state] = await Promise.all([
+    privateRole(message.from.id,env),
+    isOwner(userId,env) ? null : loadUserState(env,userId)
+  ]);
   if (admin===null) {
     await tg("sendMessage",{chat_id:message.chat.id,text:locale(message.from.language_code).startsWith("zh")
       ? "暂时无法确认身份，这条消息未转发，请稍后重试。"
@@ -4111,7 +4117,6 @@ async function handleMessage(message, env, ctx) {
     return privateSettings(message,env,"/settings","",true);
   }
   if (cmd === "/start") {
-    const state = await loadUserState(env,userId);
     const newSource=await rememberSource(env,message,!!(state?.verified || state?.topicThreadId));
     if (await isBanned(userId,env,state) || await isTopicClosed(userId,env,state)) {
       return notifyBan(env,userId,message.from.language_code);
@@ -4134,8 +4139,6 @@ async function handleMessage(message, env, ctx) {
 
   // 一次查询拿到用户全部状态，后续判定与转发全程传递，
   // 不再逐项读 KV（无 D1 时 state 为 null，走原 KV 判定）。
-  const state = await loadUserState(env, userId);
-
   const banned = await isBanned(userId,env,state) || await isTopicClosed(userId,env,state);
 
   // Only the verification and appeal flows may consume unverified input.
@@ -4273,7 +4276,7 @@ async function handleAdminMessage(message, env) {
   }
   const threadId = message.message_thread_id || null;
   const text = message.text || "";
-  if (threadId && Number(await hotGet(env,"spam_forum:"+routingScope(env)))===Number(threadId) && !text.startsWith("/")) return;
+
 
   // 关键修复：先处理管理命令，不再因 General 没有 topic_user 映射而直接 return。
   if (text.startsWith("/")) {
@@ -4284,16 +4287,18 @@ async function handleAdminMessage(message, env) {
   // 普通消息仅在用户专属话题内转发，General 的普通聊天不转发。
   if (!threadId || !message.message_id) return;
 
-  const userId = await getTopicUser(env, threadId);
-  if (userId && !await canChat(userId,env)) return;
-  if (!userId) return;
+  const [userId,spamThread,target] = await Promise.all([
+    getTopicUser(env,threadId),
+    hotGet(env,"spam_forum:"+routingScope(env)),
+    resolveReplyTarget(env,adminChatId(env),message.reply_to_message?.message_id)
+  ]);
+  if (!userId || Number(spamThread)===Number(threadId) || !await canChat(userId,env)) return;
 
   // 管理员在话题里引用了某条消息时，把它解析成用户侧对应的消息 id，
   // 让转过去的副本在用户那边也显示为对那条消息的引用。
   let replyToUserMessageId = null;
   const replied = message.reply_to_message;
   if (replied && replied.message_id) {
-    const target = await resolveReplyTarget(env, adminChatId(env), replied.message_id);
     if (target && Number(target.c) === Number(userId)) {
       replyToUserMessageId = target.m;
     }
