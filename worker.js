@@ -548,7 +548,7 @@ async function logIntercept(message,env,reason,pending=false) {
   try {
     const send=async thread=>{
       let mid=Number(await hotGet(env,key));
-      const body={chat_id,message_thread_id:thread};
+      const body={chat_id,message_thread_id:thread,disable_notification:pending};
       if (!mid || !pending) {
         const state=await loadUserState(env,id);
         const info=[pending?"⏳ 尚未通过验证":"🛑 已拦截 · "+reason,
@@ -594,6 +594,7 @@ async function resetContact(env,id,state) {
     keys.push("username:"+profile.username.toLowerCase());
   const thread=state?.topicThreadId;
   if (thread) {
+    if (!await hotPut(env,cardKey(env,id,"previous_topic"),String(thread))) throw new Error("Failed to preserve previous topic");
     await hotDelete(env,"bound_topic:"+routingScope(env)+":"+thread);
     keys.push("topic_user:"+thread);
   }
@@ -1005,7 +1006,7 @@ export default {
     if (request.method === "GET" && url.pathname === "/debug") {
       return Response.json({
         worker: "telegram-two-way-bot",
-        version: "verify-cleanup-v13",
+        version: "restore-topic-v14",
         hasBotToken: Boolean(env.BOT_TOKEN),
         hasAdminChatId: Boolean(env.ADMIN_CHAT_ID),
         hasWebhookSecret: Boolean(env.WEBHOOK_SECRET),
@@ -1733,6 +1734,32 @@ async function createUserTopic(userId, user, env, state = null) {
     return { threadId: topic.message_thread_id, card };
   };
 
+  const previous=Number(await hotGet(env,cardKey(env,userId,"previous_topic")));
+  if (Number.isSafeInteger(previous) && previous>0) {
+    let usable=true;
+    try { await tg("reopenForumTopic",{chat_id:adminChatId(env),message_thread_id:previous},env); }
+    catch(e) {
+      if (isMissingTopicError(e)) usable=false;
+      else if (!/not modified|TOPIC_NOT_MODIFIED/i.test(e.message)) throw e;
+    }
+    if (usable) {
+      if (!await hotPut(env,"bound_topic:"+routingScope(env)+":"+previous,String(userId))) throw new Error("Failed to bind previous topic");
+      await env.BOT_DATA.put(key,String(previous));
+      await env.BOT_DATA.put("topic_user:"+previous,String(userId));
+      if (!await updateUserState(env,userId,{topicThreadId:previous},state)) throw new Error("Failed to restore previous topic");
+      const card=await sendTopicInfoCard(userId,info,env,previous);
+      if (card.ok || !card.missing) {
+        await hotDelete(env,cardKey(env,userId,"previous_topic"));
+        await renameTopic(env,userId,previous,user);
+        return previous;
+      }
+      await hotDelete(env,"bound_topic:"+routingScope(env)+":"+previous);
+      await env.BOT_DATA.delete("topic_user:"+previous);
+      await env.BOT_DATA.delete(key);
+      await updateUserState(env,userId,{topicThreadId:null},state);
+    }
+    await hotDelete(env,cardKey(env,userId,"previous_topic"));
+  }
   let created = await createAndCard();
   if (!created.card.ok && created.card.missing) {
     // 幽灵话题：话题刚建好、在列表里能看到，但 Telegram 往里发消息却
@@ -4025,7 +4052,7 @@ async function handlePrivateBlock(event,env) {
   const name = state?.profile?.display || displayName(event.chat);
   const text = ["🚫 用户已拉黑机器人","昵称："+name,"用户 ID："+id,
     "对方已停止接收机器人消息。此操作不会改变管理群的封禁名单。"].join("\n");
-  const body = {chat_id:adminChatId(env),text};
+  const body = {chat_id:adminChatId(env),text,disable_notification:true};
   if (state?.topicThreadId && !state.topicClosed) {
     try { return await tg("sendMessage",{...body,message_thread_id:Number(state.topicThreadId)},env); }
     catch(e) { if (!/thread|topic|not found/i.test(e.message)) throw e; }
@@ -4282,7 +4309,7 @@ async function handleAdminMessage(message, env) {
   try { copied = await tg("copyMessage",copyBody,env); }
   catch (e) {
     if (!/bot was blocked by the user|bot is blocked by the user/i.test(e.message)) throw e;
-    await tg("sendMessage",{chat_id:adminChatId(env),message_thread_id:threadId,
+    await tg("sendMessage",{chat_id:adminChatId(env),message_thread_id:threadId,disable_notification:true,
       text:"⚠️ 消息未送达，对方已拉黑机器人。"},env);
     return;
   }
