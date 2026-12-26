@@ -1005,7 +1005,7 @@ export default {
     if (request.method === "GET" && url.pathname === "/debug") {
       return Response.json({
         worker: "telegram-two-way-bot",
-        version: "first-source-v12",
+        version: "verify-cleanup-v13",
         hasBotToken: Boolean(env.BOT_TOKEN),
         hasAdminChatId: Boolean(env.ADMIN_CHAT_ID),
         hasWebhookSecret: Boolean(env.WEBHOOK_SECRET),
@@ -3127,6 +3127,10 @@ async function sendVerifyPrompt(message, env, force = false, discarded = false) 
   }
   await deleteVerifyPrompts(userId,env);
   const sent = await sendRich(env,userId,item,verificationButtons(code));
+  if (sent?.message_id && await canChat(userId,env)) {
+    await tg("deleteMessage",{chat_id:message.chat.id,message_id:sent.message_id},env).catch(()=>{});
+    return;
+  }
   if (sent?.message_id) {
     await hotPut(env,"vprompt:"+userId,String(now),3600);
     if (discarded) await hotPut(env,"verify_notice:"+userId,"1",600);
@@ -3134,6 +3138,7 @@ async function sendVerifyPrompt(message, env, force = false, discarded = false) 
     await hotPut(env,"vprompt_msgs:"+userId,JSON.stringify([{
       chat_id:message.chat.id,message_id:sent.message_id,ts:Date.now(),welcome:true,photo:!!sent.photo,code
     }]),7*86400);
+    if (await canChat(userId,env)) await deleteVerifyPrompts(userId,env);
   }
 }
 
@@ -4089,6 +4094,7 @@ async function handleMessage(message, env, ctx) {
       ? template(env,newSource && !state?.verified ? "welcome":"returning",message.from.language_code,false,await sourceId(env,userId)).then(item=>sendRich(env,userId,item))
       : sendVerifyPrompt(message,env,true);
     if (verified) {
+      await deleteVerifyPrompts(userId,env);
       await Promise.all([greetingTask,startTopic(message,env,state,newSource).catch(()=>console.warn("Topic unavailable"))]);
     } else {
       await Promise.all([greetingTask, pendingContact(message,env,state)]);
