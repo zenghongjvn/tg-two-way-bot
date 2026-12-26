@@ -232,7 +232,7 @@ const RETURNING = {
   ar:"👋 أهلًا بعودتك! تم التحقق من حسابك ويمكنك إرسال الرسائل مباشرة.",
   vi:"👋 Chào mừng bạn quay lại! Bạn đã xác minh và có thể nhắn tin ngay."
 };
-const LABEL = {returning:"已验证欢迎语",welcome:"首次欢迎语",ack:"转发回执",verified:"验证成功",verify:"验证提示"};
+const LABEL = {returning:"已验证欢迎语",welcome:"首次欢迎语",ack:"转发回执",verified:"验证成功",blocked:"封禁回执",verify:"验证提示"};
 const LANGUAGE_NAMES = ["简体中文","繁體中文","English","日本語","한국어","Русский","Español","Français","Deutsch","Português","العربية","Tiếng Việt"];
 function uiLanguage(code) {
   return localeKeys(code).find(k=>Object.hasOwn(UI,k)) || "en";
@@ -358,14 +358,16 @@ async function appealCard(env,id,code,step,msg=null) {
   const key=cardKey(env,id,"appeal");
   const last=JSON.parse(await hotGet(env,key)||"null");
   const language=code || last?.language || (await getProfile(env,id))?.language || "en";
-  const text=tr(language,step);
+  const receipt = step==="blocked" ? await template(env,"blocked",language) : null;
+  const text = receipt?.text || tr(language,step);
+  const entities = receipt?.entities || [];
   const markup={inline_keyboard:[]};
   if (step==="blocked") markup.inline_keyboard.push([{text:"📝 "+tr(language,"appeal"),callback_data:"appeal:start"}]);
   if (step==="challenge" && selfOrigin) markup.inline_keyboard.push([{text:"🧩 "+tr(language,"slide"),web_app:{url:selfOrigin+"/verify?appeal=1&lang="+uiLanguage(language)}}]);
   const mid=msg?.message_id || last?.mid;
   if (mid) {
     try {
-      await tg("editMessageText",{chat_id:Number(id),message_id:mid,text,reply_markup:markup},env);
+      await richCall("editMessageText",{chat_id:Number(id),message_id:mid,text,entities,reply_markup:markup},env);
       await hotPut(env,key,JSON.stringify({mid,language,step}));
       return;
     } catch(e) {
@@ -373,7 +375,7 @@ async function appealCard(env,id,code,step,msg=null) {
       if (!/not found|can't be edited|no text|cannot be edited/i.test(e.message)) throw e;
     }
   }
-  const sent=await tg("sendMessage",{chat_id:Number(id),text,reply_markup:markup},env);
+  const sent=await richCall("sendMessage",{chat_id:Number(id),text,entities,reply_markup:markup},env);
   if (sent?.message_id) await hotPut(env,key,JSON.stringify({mid:sent.message_id,language,step}));
 }
 
@@ -578,7 +580,7 @@ async function renameTopic(env,id,thread,user) {
 const PANEL = [
   [{text:"👋 首次欢迎语",callback_data:"cfg:welcome"},{text:"👋 已验证欢迎语",callback_data:"cfg:returning"}],
   [{text:"🧩 验证提示",callback_data:"cfg:verify"},{text:"💬 转发回执",callback_data:"cfg:ack"}],
-  [{text:"✅ 验证成功",callback_data:"cfg:verified"}],
+  [{text:"✅ 验证成功",callback_data:"cfg:verified"},{text:"🚫 封禁回执",callback_data:"cfg:blocked"}],
   [{text:"📊 统计",callback_data:"cfg:stats"},{text:"🛡 反广告",callback_data:"cfg:antispam"}],
   [{text:"屏蔽词",callback_data:"cfg:words"},{text:"封禁名单",callback_data:"cfg:banned"}],
   [settingButton("🔗 用户来源","source")],
@@ -782,7 +784,8 @@ async function privateSettings(message, env, cmd, arg, authorized=false) {
   if (saved) buttons.push([settingButton("删除此语言应答语",kind+" "+lang+" confirm")]);
   const view=["view","preview","detail"].includes(action);
   const instruction=["welcome","returning"].includes(kind) ? "直接发送文字或单张图片，可带说明。" : "直接发送文字，可含大会员表情。";
-  const header=title+(view?"":"\n\n"+instruction+"10 分钟内有效。"+(kind==="verified"?"最多 1024 个字符。":""))+"\n\n当前内容\n";
+  const note = kind==="blocked" ? "\n系统会在下方添加本地化的申请解封按钮，后续步骤使用内置翻译。" : "";
+  const header=title+note+(view?"":"\n\n"+instruction+"10 分钟内有效。"+(kind==="verified"?"最多 1024 个字符。":""))+"\n\n当前内容\n";
   const original=item.text || item.caption || (item.photo?"（图片无说明）":"");
   let body=header+original;
   let entities=(item.entities || item.caption_entities || []).map(e=>({...e,offset:e.offset+header.length}));
@@ -892,7 +895,7 @@ export default {
     if (request.method === "GET" && url.pathname === "/debug") {
       return Response.json({
         worker: "telegram-two-way-bot",
-        version: "moderation-v9",
+        version: "ban-receipts-v10",
         hasBotToken: Boolean(env.BOT_TOKEN),
         hasAdminChatId: Boolean(env.ADMIN_CHAT_ID),
         hasWebhookSecret: Boolean(env.WEBHOOK_SECRET),
