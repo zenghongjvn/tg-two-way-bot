@@ -53,7 +53,7 @@
  * 不再丢消息（思路来自用户 @zxj868 的反馈与修复稿）。
  *
  * 资料卡容错：新话题的资料卡发送失败不再中断转发（重试一次后只记
- * 日志）；验证后的扣留消息补转发逐条隔离，单条失败不连累其余。
+ * 日志）；验证后的扣留消息转发逐条隔离，单条失败不连累其余。
  * 若资料卡失败是因为新话题刚建好却报 thread not found（话题在列表
  * 里存在、但 Telegram 拒绝写入），建话题时会当场删映射重建一个
  * 话题并把资料卡发进新话题，不再留下空壳话题。
@@ -61,13 +61,13 @@
  * 用户主页链接：新用户会话卡片与资料更新卡片带「👤 查看用户主页」
  * 按钮（tg://user?id=<用户ID>），没有 @用户名的用户也能点开主页。
  *
- * 私聊真人验证：未验证用户（新老一视同仁）私聊时消息先扣下，机器人
+ * 私聊真人验证：未验证用户（新老一视同仁）私聊时消息直接丢弃，机器人
  * 发带两个并排按钮的提示：「🧩 滑动验证」打开小程序验证页，只做
  * 滑块拼图（图片由 Worker 本地按种子生成 PNG，缺口横坐标只存
  * 服务端）；「🧮 答题验证」直接在聊天里答一道三数加减题
  * （a ± b ± c = ?，答案在 0–20 内，正确答案只存服务端），全程在
  * Telegram 内、不依赖外部网络（验证页在部分网络打不开时的路）。
- * 通过后永久免验证，扣下的消息自动补转发。BotFather 无需开启
+ * 通过后免验证，用户需重新发送之前的消息。BotFather 无需开启
  * Mini App，内联 web_app 按钮直接打开 Worker 的 /verify 页面。
  * 答错 3 次与滑块共用 60 秒冷却（vcool:），题目 5 分钟过期。
  *
@@ -473,7 +473,7 @@ async function logIntercept(message,env,reason,pending=false) {
         mid=card.message_id;
         if (pending || !state?.topicThreadId) await hotPut(env,key,String(mid));
       }
-      if (message.message_id && !/^\/start(?:@\w+)?(?:\s|$)/i.test(message.text || "")) {
+      if (!pending && message.message_id && !/^\/start(?:@\w+)?(?:\s|$)/i.test(message.text || "")) {
         const reply_parameters={message_id:mid,allow_sending_without_reply:true};
         try {
           await tg("copyMessage",{...body,from_chat_id:message.chat.id,message_id:message.message_id,reply_parameters},env);
@@ -895,7 +895,7 @@ export default {
     if (request.method === "GET" && url.pathname === "/debug") {
       return Response.json({
         worker: "telegram-two-way-bot",
-        version: "ban-receipts-v10",
+        version: "verified-inbox-v11",
         hasBotToken: Boolean(env.BOT_TOKEN),
         hasAdminChatId: Boolean(env.ADMIN_CHAT_ID),
         hasWebhookSecret: Boolean(env.WEBHOOK_SECRET),
@@ -1293,7 +1293,6 @@ function stateFromParts(userId, parts) {
     appealState,
     appealStateExpiresAt: appealState ? (parts.appealStateExpiresAt || null) : null,
     aswhite: Boolean(parts.aswhite),
-    heldRaw: parts.heldRaw || null,
     aswarnRaw: parts.aswarnRaw || null
   };
 }
@@ -1307,12 +1306,12 @@ async function readLegacyUserState(env, userId) {
     }
   };
   const [verified, ban, topicClosed, profileRaw, userTopic, muted,
-    appealState, aswhite, held, aswarn] = await Promise.all([
+    appealState, aswhite, aswarn] = await Promise.all([
     get(`verified:${userId}`), get(`ban:${userId}`),
     get(`topic_closed:${userId}`), get(`profile:${userId}`),
     get(`user_topic:${userId}`), get(`muted:${userId}`),
     get(`appeal_state:${userId}`), get(`aswhite:${userId}`),
-    get(`vhold:${routingScope(env)}:${userId}`), get(`aswarn:${userId}`)
+    get(`aswarn:${userId}`)
   ]);
   const profile = parseProfileRaw(profileRaw);
   let mutedUntil = 0;
@@ -1329,13 +1328,11 @@ async function readLegacyUserState(env, userId) {
     appealState: appealState || null,
     appealStateExpiresAt: appealState ? Date.now() + 3600 * 1000 : null,
     aswhite: aswhite === "1",
-    heldRaw: held || null,
     aswarnRaw: aswarn || null
   };
 }
 
-// 入站一次查询拿到用户全部状态（user_state 一行 + 扣留/提醒
-// 两个 hot_kv 左连接）。首次触达时把旧 KV 状态合并回填，
+// 一次读取用户状态和反广告提醒。
 // 之后 kv_backfilled=1，热路径零 KV 读。无 D1 返回 null，
 // 调用方走原 KV 逻辑；D1 查询故障时用 KV 旧键拼状态兜底。
 async function loadUserState(env, userId) {
@@ -1347,21 +1344,16 @@ async function loadUserState(env, userId) {
       "SELECT u.profile, u.username, u.verified, u.banned, u.topic_closed, " +
       "u.topic_thread_id, u.muted_until, u.appeal_state, " +
       "u.appeal_state_expires_at, u.aswhite, u.kv_backfilled, " +
-      "h1.value AS held_value, h1.expires_at AS held_expires_at, " +
       "h2.value AS aswarn_value, h2.expires_at AS aswarn_expires_at " +
       "FROM (SELECT ? AS base_id) base " +
       "LEFT JOIN user_state u ON u.user_id = base.base_id " +
-      "LEFT JOIN hot_kv h1 ON h1.key = ? || base.base_id " +
       "LEFT JOIN hot_kv h2 ON h2.key = 'aswarn:' || base.base_id"
-    ).bind(userId,"vhold:"+routingScope(env)+":").first();
+    ).bind(userId).first();
   } catch (e) {
     console.error("loadUserState D1 failed, fallback KV:", e?.message || String(e));
     return scopedState(env,userId, await readLegacyUserState(env, userId));
   }
   const now = Date.now();
-  const heldRaw = row?.held_value &&
-    (row.held_expires_at == null || Number(row.held_expires_at) > now)
-    ? row.held_value : null;
   const aswarnRaw = row?.aswarn_value &&
     (row.aswarn_expires_at == null || Number(row.aswarn_expires_at) > now)
     ? row.aswarn_value : null;
@@ -1377,7 +1369,6 @@ async function loadUserState(env, userId) {
     appealStateExpiresAt: row?.appeal_state_expires_at
       ? Number(row.appeal_state_expires_at) : null,
     aswhite: Number(row?.aswhite) === 1,
-    heldRaw,
     aswarnRaw
   };
   if (Number(row?.kv_backfilled) === 1) return scopedState(env,userId, fromRow);
@@ -1395,12 +1386,8 @@ async function loadUserState(env, userId) {
     appealStateExpiresAt: fromRow.appealState
       ? fromRow.appealStateExpiresAt : legacy.appealStateExpiresAt,
     aswhite: fromRow.aswhite || legacy.aswhite,
-    heldRaw: fromRow.heldRaw || legacy.heldRaw,
     aswarnRaw: fromRow.aswarnRaw || legacy.aswarnRaw
   };
-  if (!fromRow.heldRaw && legacy.heldRaw) {
-    await hotPut(env, `vhold:${routingScope(env)}:${userId}`, legacy.heldRaw, 86400);
-  }
   if (!fromRow.aswarnRaw && legacy.aswarnRaw) {
     await hotPut(env, `aswarn:${userId}`, legacy.aswarnRaw, 86400);
   }
@@ -1618,8 +1605,7 @@ async function createUserTopic(userId, user, env, state = null) {
       }, env);
     } catch (e) {
       // 建话题撞上 Telegram 临时错误时隔一秒重试一次（2026-12-02 实测：
-      // 验证回放时建话题失败，导致该用户整批扣留消息卡死）。
-      console.error("createForumTopic failed, retrying once", userId, e && e.message);
+            console.error("createForumTopic failed, retrying once", userId, e && e.message);
       await new Promise(r => setTimeout(r, 1200));
       topic = await tg("createForumTopic", {
         chat_id: adminChatId(env),
@@ -1654,7 +1640,7 @@ async function createUserTopic(userId, user, env, state = null) {
 }
 
 // 话题资料卡：发送失败绝不能中断建话题/转发主流程（2026-11-30 实测：
-// 新用户验证通过后集中补转发时，发卡撞上临时故障会让整个话题永久
+// 新用户验证通过后集中转发时，发卡撞上临时故障会让整个话题永久
 // 缺卡，后续消息又都正常转发，管理员还以为功能坏了）。失败重试一次，
 // 再失败只记日志——消息转发优先，卡片只是锦上添花。
 // 返回值：成功为 { ok: true }；两次都失败为 { ok: false, missing }，
@@ -2178,7 +2164,6 @@ async function antispamBan(message, platforms, env, state = null) {
     source: "antispam"
   }, env, state);
   await hotDelete(env, `vhold:${routingScope(env)}:${userId}`);
-  if (state) state.heldRaw = null;
   await logIntercept(message,env,"反广告平台 · "+platforms.join("、"));
   await notifyBan(env,userId,message.from.language_code);
 }
@@ -2249,6 +2234,7 @@ async function handleMessageReaction(reaction, env) {
     const messageId = reaction.message_id;
     if (!chatId || !messageId) return;
     if (reaction.chat.type==="private" && await privateRole(chatId,env)!==false) return;
+    if (reaction.chat.type==="private" && !await isVerified(String(chatId),env)) return;
     const target = await resolveReplyTarget(env, chatId, messageId);
     if (!target) return;
     const reactions = (reaction.new_reaction || [])
@@ -2628,6 +2614,7 @@ async function handleEditedMessage(edited, env) {
   if (edited.from && botId && edited.from.id === botId) return;
 
   if (edited.chat.type==="private" && await privateRole(edited.chat.id,env)!==false) return;
+  if (edited.chat.type==="private" && !await isVerified(String(edited.chat.id),env)) return;
   let target = await resolveReplyTarget(env, edited.chat.id, edited.message_id);
   if (!target) {
     // 对应关系在转发时写入；刚转发完一两秒内就编辑，KV 兜底路径
@@ -2934,16 +2921,9 @@ function localizedPage(url) {
   return html;
 }
 // ================= 私聊真人验证（滑动验证 / 答题验证） =================
-// 流程：未验证用户（含老用户）私聊发消息 → 消息先扣在 KV（vhold:），
-// 机器人回一条带两个并排按钮的验证提示：「🧩 滑动验证」打开小程序
-// 验证页，只做滑块拼图（/verify/submit 核对，拼图缺口坐标只存
-// 服务端）；「🧮 答题验证」直接在聊天里答三数加减题（答案 0–20，
-// 正确答案只存服务端 vquiz:）。通过后写入 verified:（永久免验证），并把
-// 扣下的消息按原顺序走正常流程补转发。
-// BotFather 无需任何设置：内联按钮的 web_app 直接打开 Worker 的
-// /verify 页面。答错 3 次与滑块共用 60 秒冷却（vcool:）；题目 5 分钟过期。
-// 存储键（D1 hot_kv，旧 KV 同名键只读迁移）：vhold:<userId> /
-// vprompt:<userId> / vprompt_msgs:<userId> / vquiz_msgs:<userId> /
+// Unverified messages are discarded at ingress. Only /start may create a
+// metadata-only pending card. No incoming payload is stored for later delivery.
+// Verification prompts and challenges:
 // vchal:<nonce> / vchal_user:<userId> / vquiz:<userId> / vcool:<userId>；
 // verified 标记在 D1 user_state，并低频同步一份 KV verified:<userId>。
 
@@ -2954,22 +2934,6 @@ async function isVerified(userId, env, state = null) {
   const loaded = await loadUserState(env, userId);
   if (loaded) return Boolean(loaded.verified);
   return (await env.BOT_DATA.get(`verified:${userId}`)) === "1";
-}
-
-async function holdMessage(message, env, state = null) {
-  const userId = String(message.from.id);
-  const key = `vhold:${routingScope(env)}:${userId}`;
-  let list = [];
-  try {
-    list = JSON.parse((await hotGet(env, key)) || "[]");
-  } catch {
-    list = [];
-  }
-  if (Array.isArray(list) && list.length < 5) {
-    list.push(message);
-    await hotPut(env, key, JSON.stringify(list), 86400);
-    if (state) state.heldRaw = JSON.stringify(list);
-  }
 }
 
 // 删除之前发出的验证消息（带滑动/答题按钮的提示、聊天答题题目），
@@ -3008,18 +2972,38 @@ async function deleteVerifyPrompts(userId, env, beforeTs = Infinity) {
   await deleteVerifyMessages(userId, env, ["vprompt_msgs", "vquiz_msgs"], beforeTs);
 }
 
-async function sendVerifyPrompt(message, env, force = false) {
+const VERIFY_FIRST = {
+  zh:"这条消息未送达。请先完成验证，再重新发送。",
+  "zh-hant":"這則訊息未送達。請先完成驗證，再重新傳送。",
+  en:"Your message wasn’t delivered. Please verify first, then send it again.",
+  ja:"メッセージは届いていません。認証後にもう一度送信してください。",
+  ko:"메시지가 전달되지 않았습니다. 인증 후 다시 보내 주세요.",
+  ru:"Сообщение не доставлено. Пройдите проверку и отправьте его ещё раз.",
+  es:"El mensaje no se entregó. Verifícate y vuelve a enviarlo.",
+  fr:"Message non transmis. Vérifiez votre identité puis renvoyez le message.",
+  de:"Die Nachricht wurde nicht zugestellt. Bitte bestätige dich und sende sie erneut.",
+  pt:"A mensagem não foi entregue. Conclua a verificação e envie novamente.",
+  ar:"لم تُسلّم الرسالة. أكمل التحقق ثم أرسلها مجددًا.",
+  vi:"Tin nhắn chưa được gửi. Hãy xác minh rồi gửi lại."
+};
+async function sendVerifyPrompt(message, env, force = false, discarded = false) {
   const userId = String(message.from.id);
   const now = Date.now();
   if (!force) {
     const last = Number((await hotGet(env, `vprompt:${userId}`)) || 0);
-    if (now - last < 10 * 60 * 1000) return;
+    if (now - last < 10 * 60 * 1000) {
+      if (discarded && !await hotGet(env,"verify_notice:"+userId)) {
+        await sendRich(env,userId,{text:VERIFY_FIRST[uiLanguage(message.from.language_code)]});
+        await hotPut(env,"verify_notice:"+userId,"1",600);
+      }
+      return;
+    }
   }
 
   const code = message.from.language_code;
   const item = {...await greeting(env,code)};
   const field = item.photo ? "caption" : "text";
-  const hint = await hotGet(env,"verify_hint_hidden")==="1" ? null : await template(env,"verify",code);
+  const hint = discarded ? {text:VERIFY_FIRST[uiLanguage(code)]} : await hotGet(env,"verify_hint_hidden")==="1" ? null : await template(env,"verify",code);
   if (hint) {
     const original = item[field] || "";
     const combined = original ? original+"\n\n"+hint.text : hint.text;
@@ -3034,60 +3018,12 @@ async function sendVerifyPrompt(message, env, force = false) {
   const sent = await sendRich(env,userId,item,verificationButtons(code));
   if (sent?.message_id) {
     await hotPut(env,"vprompt:"+userId,String(now),3600);
+    if (discarded) await hotPut(env,"verify_notice:"+userId,"1",600);
+    else await hotDelete(env,"verify_notice:"+userId);
     await hotPut(env,"vprompt_msgs:"+userId,JSON.stringify([{
       chat_id:message.chat.id,message_id:sent.message_id,ts:Date.now(),welcome:true,photo:!!sent.photo,code
     }]),7*86400);
   }
-}
-
-async function replayHeldMessages(userId, env, state = null) {
-  const key = `vhold:${routingScope(env)}:${userId}`;
-  const raw = state && state.heldRaw !== undefined
-    ? state.heldRaw : await hotGet(env, key);
-  let list = [];
-  try {
-    list = JSON.parse(raw || "[]");
-  } catch {
-    list = [];
-  }
-  if (!Array.isArray(list) || list.length === 0) return;
-  // 成功一条才删一条：先转发、后清理。旧实现先删后转，一条失败
-  // （如建话题撞上 Telegram 临时错误）整批扣留消息就永久卡死，
-  // 用户却已收到「已转给管理员」的通知（2026-12-02 实测事故）。
-  const doneIds = new Set();
-  let delivered = 0;
-  for (const held of list) {
-    if (held && held.from && held.chat) {
-      // 逐条隔离：一条补转发失败不能连累后面几条一起丢。
-      try {
-        if (await processUserMessage(held, env, { skipAck: true, state })) delivered++;
-        doneIds.add(held.message_id);
-      } catch (e) {
-        console.error("replay held message failed", userId, e && e.message);
-      }
-    } else if (held) {
-      doneIds.add(held.message_id);
-    }
-  }
-  if (doneIds.size === 0) return;
-  // 重新读取当前扣留列表再删已成功的：回放期间新扣下的消息
-  // 不能被误删。
-  let current = [];
-  try {
-    current = JSON.parse((await hotGet(env, key)) || "[]");
-  } catch {
-    current = [];
-  }
-  if (!Array.isArray(current)) current = [];
-  const remaining = current.filter(m => !doneIds.has(m && m.message_id));
-  if (remaining.length === 0) {
-    await hotDelete(env, key);
-    if (state) state.heldRaw = null;
-  } else if (remaining.length !== current.length) {
-    await hotPut(env, key, JSON.stringify(remaining), 86400);
-    if (state) state.heldRaw = JSON.stringify(remaining);
-  }
-  return delivered;
 }
 
 async function validateInitData(initData, botToken) {
@@ -3341,7 +3277,7 @@ async function sliderFailTotal(userId, env) {
 }
 
 // 验证通过的统一收尾（滑块与答题共用）：删验证提示消息、打标、
-// 清失败计数、发确认、补转发扣下的消息；封禁用户只清扣留并提示。
+// 验证通过后更新欢迎消息，并将待验证资料卡关联到用户话题。
 // 已验证过再走进来（旧按钮重复点）只删提示，不重复发通过通知。
 async function completeVerification(userId, env, ctx, extraMsgs = [], state = null, language) {
   if (await privateRole(Number(userId),env)!==false) return;
@@ -3374,30 +3310,22 @@ async function completeVerification(userId, env, ctx, extraMsgs = [], state = nu
   await hotDelete(env, `vprompt:${userId}`);
   if (!state) state = await loadUserState(env, userId);
   if (await isVerified(userId, env, state)) return;
+  // Discard any still-live entries written by pre-v11 deployments.
+  await hotDelete(env, `vhold:${routingScope(env)}:${userId}`);
   await markVerified(env, userId, state);
   await hotDelete(env, `vfail:${userId}`);
   if (await isBanned(userId, env, state)) {
-    await hotDelete(env, `vhold:${routingScope(env)}:${userId}`);
-    if (state) state.heldRaw = null;
     await notifyBan(env,userId,code);
     return;
   }
-  // Replace the welcome first. A Telegram edit failure must not lose held messages.
   try { await showVerified(env,userId,code,original); }
   catch { console.warn("Unable to update verification message"); }
-  if (!state?.heldRaw && state?.profile) {
+  if (state?.profile && !state.topicThreadId) {
     const p=state.profile;
     await getTopicForUser(userId,{id:Number(userId),first_name:p.firstName,last_name:p.lastName,username:p.username,language_code:code},env,state);
   }
-  const delivered = await replayHeldMessages(userId, env, state);
-  // 「验证通过、消息已转发」的成功通知。
   const fresh = await loadUserState(env, userId);
-  if (fresh ? fresh.banned : await isBanned(userId, env)) return;
-  await refreshCards(env,userId,fresh).catch(()=>{});
-  const stillHeld = state && state.heldRaw !== undefined
-    ? state.heldRaw : await hotGet(env, `vhold:${routingScope(env)}:${userId}`);
-  if (delivered) await sendReceipt(env,userId,code,true,ctx);
-  if (stillHeld) await sendRich(env,userId,{text:tr(code,"retry")});
+  if (fresh?.verified && !fresh.banned) await refreshCards(env,userId,fresh).catch(()=>{});
 }
 
 // ---------- 聊天答题验证（验证页打不开时的全网通入口） ----------
@@ -3836,14 +3764,11 @@ async function handleVerifySubmit(request, env, ctx) {
 }
 
 // 验证通过后的正常处理：存资料、建/取话题、关键词过滤、转发。
-// handleMessage 在验证闸门之后调用；回放扣留消息时也走这里（skipAck）。
 async function processUserMessage(message, env, opts = {}) {
   const userId = String(message.from.id);
   const adminId = adminChatId(env);
   const state = opts.state || await loadUserState(env, userId);
 
-  // 已封禁直接丢弃：验证回放时前一条触发自动封禁，后面的扣留
-  // 消息不能再被转发进管理群（state 共享，banUser 会同步标记）。
   if (await isBanned(userId, env, state)) return;
   if (!await isVerified(userId,env,state)) throw new Error("Verification required");
 
@@ -3877,10 +3802,7 @@ async function processUserMessage(message, env, opts = {}) {
     threadId = r.threadId;
   }
 
-  // 刷屏计数：每条实际处理的消息计一次（验证回放的扣留消息不计，
-  // 它们是同一批旧消息，不能在回放瞬间被压成刷屏）。触发禁言时
-  // 本条不转发，并通知用户本人和其话题。
-  if (!opts.skipAck) {
+  {
     const spam = await recordSpamMessage(userId, env, state);
     if (spam.muted) {
       await logIntercept(message,env,"刷屏禁言");
@@ -3969,7 +3891,7 @@ async function processUserMessage(message, env, opts = {}) {
   try {
     const awaitingFirst = await hotGet(env,"await_first:"+userId);
     if (awaitingFirst) await hotPut(env,"await_first:"+userId,"",60);
-    if (!opts.skipAck) await sendReceipt(env,userId,message.from.language_code,saved.isNew || !!awaitingFirst,opts.ctx);
+    await sendReceipt(env,userId,message.from.language_code,saved.isNew || !!awaitingFirst,opts.ctx);
   } catch { console.warn("Receipt unavailable after forwarding"); }
   return true;
 }
@@ -4044,7 +3966,6 @@ async function handleMessage(message, env, ctx) {
     const state = await loadUserState(env,userId);
     const newSource=await rememberSource(env,message);
     if (await isBanned(userId,env,state) || await isTopicClosed(userId,env,state)) {
-      await logIntercept(message,env,"已封禁");
       return notifyBan(env,userId,message.from.language_code);
     }
     const verified = await isVerified(userId,env,state);
@@ -4067,7 +3988,18 @@ async function handleMessage(message, env, ctx) {
   const state = await loadUserState(env, userId);
 
   const banned = await isBanned(userId,env,state) || await isTopicClosed(userId,env,state);
-  // 解封申诉说明捕获：滑动验证已通过、正在等说明时，
+
+  // Only the verification and appeal flows may consume unverified input.
+  const verifiedKnown = await isVerified(userId,env,state);
+  const appealReady = banned && await getAppealState(env,userId,state)==="await_text";
+  if (!verifiedKnown && !appealReady) {
+    if (banned) return notifyBan(env,userId,message.from.language_code);
+    // Ordinary input may prompt verification but must never reach the forum.
+    if (!state?.profile) await saveProfile(message.from,env,state);
+    await sendVerifyPrompt(message,env,false,true);
+    return;
+  }
+
   // 用户发的文字就是申诉说明，转发管理群等管理员按钮审核。
   if (banned && (await getAppealState(env,userId,state))==="await_text" && !message.text?.trim()) return appealCard(env,userId,message.from.language_code,"explain");
   if (banned && message.text &&
@@ -4119,25 +4051,16 @@ async function handleMessage(message, env, ctx) {
     return notifyBan(env,userId,message.from.language_code);
   }
 
-  // 反广告平台检查：宽松/标准只查未验证的新用户（首次联系），
-  // 严格连已验证老用户也查（结果有缓存，不会每条都问平台）。
-  let verifiedKnown = null;
-  {
-    const level = await getAntispamLevel(env);
-    if (level !== "off") {
-      verifiedKnown = await isVerified(userId, env, state);
+  if (await getAntispamLevel(env) === "strict") {
+    const verdict = await evaluateAntispam(userId, env, state);
+    if (verdict.action === "ban") {
+      await antispamBan(message, verdict.platforms, env, state);
+      return;
     }
-    if (level !== "off" && (level === "strict" || !verifiedKnown)) {
-      const verdict = await evaluateAntispam(userId, env, state);
-      if (verdict.action === "ban") {
-        await antispamBan(message, verdict.platforms, env, state);
-        return;
-      }
-      if (verdict.action === "warn") {
-        const warnRaw = JSON.stringify(verdict.platforms);
-        await hotPut(env, `aswarn:${userId}`, warnRaw, 86400);
-        if (state) state.aswarnRaw = warnRaw;
-      }
+    if (verdict.action === "warn") {
+      const warnRaw = JSON.stringify(verdict.platforms);
+      await hotPut(env, `aswarn:${userId}`, warnRaw, 86400);
+      if (state) state.aswarnRaw = warnRaw;
     }
   }
 
@@ -4145,26 +4068,6 @@ async function handleMessage(message, env, ctx) {
   if (await isMuted(userId, env, state)) {
     await logIntercept(message,env,"禁言中");
     return;
-  }
-
-  // 真人验证闸门：未验证（新老用户一视同仁）的消息先扣下，只发验证
-  // 提示；通过验证后由回放逻辑走 processUserMessage 补转发。
-  if (!(verifiedKnown ?? await isVerified(userId, env, state))) {
-    await pendingContact(message,env,state);
-    await holdMessage(message, env, state);
-    await sendVerifyPrompt(message, env);
-    return;
-  }
-
-  // 自愈补发：扣留区有残留时先按原顺序补转发再处理本条。残留来源：
-  // 回放中途失败、验证标记同步延迟导致刚通过验证的消息又被扣下。
-  // D1 模式下扣留内容随 loadUserState 一次查回，无残留零额外查询。
-  if (!state || state.heldRaw) {
-    try {
-      await replayHeldMessages(userId, env, state);
-    } catch (e) {
-      console.error("self-heal replay failed", userId, e && e.message);
-    }
   }
 
   await processUserMessage(message, env, { ctx, state });
