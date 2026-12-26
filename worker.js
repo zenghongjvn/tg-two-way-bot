@@ -283,6 +283,55 @@ async function sendRich(env,id,item,reply_markup) {
 async function deliverGreeting(env,id,code) {
   return sendRich(env,id,await greeting(env,code));
 }
+const EMBED_BUTTONS_KEY = "experimental:embedded_buttons";
+
+function buttonMessage(item, markup) {
+  const blocks = [];
+  if (item.photo) blocks.push({type:"photo",photo:{type:"photo",media:item.photo}});
+  const content = item.photo ? item.caption : item.text;
+  const entities = (item.photo ? item.caption_entities : item.entities) || [];
+  const parts = [];
+  let cursor = 0;
+  for (const entity of entities) {
+    const {offset,length,type} = entity;
+    if (offset < cursor || offset + length > content.length) return null;
+    if (offset > cursor) parts.push(content.slice(cursor,offset));
+    const text = content.slice(offset,offset+length);
+    if (type==="custom_emoji") parts.push({type,custom_emoji_id:entity.custom_emoji_id,alternative_text:text});
+    else if (["bold","italic","underline","strikethrough","spoiler"].includes(type)) parts.push({type,text});
+    else if (type==="text_link") parts.push({type:"url",text,url:entity.url});
+    else if (["mention","hashtag","bot_command","url","email","phone_number"].includes(type)) parts.push(text);
+    else return null;
+    cursor = offset+length;
+  }
+  if (content) {
+    if (cursor<content.length) parts.push(content.slice(cursor));
+    blocks.push({type:"paragraph",text:parts.length===1 ? parts[0] : parts});
+  }
+  for (const buttons of markup.inline_keyboard) {
+    blocks.push({type:"buttons",align:"center",buttons});
+  }
+  return {blocks};
+}
+
+async function sendActionCard(env,id,item,markup,mid=null) {
+  const base={chat_id:Number(id)};
+  if (mid) base.message_id=mid;
+  if (markup.inline_keyboard.length && await hotGet(env,EMBED_BUTTONS_KEY)==="1") {
+    const rich_message=buttonMessage(item,markup);
+    if (rich_message) {
+      try {
+        return await tg(mid?"editMessageText":"sendRichMessage",{...base,rich_message},env);
+      } catch(e) {
+        if (/not modified/i.test(e.message)) return true;
+        if (![400,404].includes(e.telegramStatus) || /not found|can't be edited/i.test(e.message) && mid) throw e;
+      }
+    }
+  }
+  if (mid) return richCall("editMessageText",{...base,text:item.text,entities:item.entities,reply_markup:markup},env);
+  return sendRich(env,id,item,markup);
+}
+
 function verificationButtons(code) {
   return {inline_keyboard:[[
     ...(selfOrigin ? [{text:"🧩 "+tr(code,"slide"),web_app:{url:selfOrigin+"/verify?lang="+uiLanguage(code)}}] : []),
@@ -452,7 +501,7 @@ async function appealCard(env,id,code,step,msg=null) {
   const mid=msg?.message_id || last?.mid;
   if (mid) {
     try {
-      await richCall("editMessageText",{chat_id:Number(id),message_id:mid,text,entities,reply_markup:markup},env);
+      await sendActionCard(env,id,{text,entities},markup,mid);
       await hotPut(env,key,JSON.stringify({mid,language,step}));
       return;
     } catch(e) {
@@ -460,7 +509,7 @@ async function appealCard(env,id,code,step,msg=null) {
       if (!/not found|can't be edited|no text|cannot be edited/i.test(e.message)) throw e;
     }
   }
-  const sent=await richCall("sendMessage",{chat_id:Number(id),text,entities,reply_markup:markup},env);
+  const sent=await sendActionCard(env,id,{text,entities},markup);
   if (sent?.message_id) await hotPut(env,key,JSON.stringify({mid:sent.message_id,language,step}));
 }
 
@@ -669,7 +718,7 @@ const PANEL = [
   [{text:"✅ 验证成功",callback_data:"cfg:verified"},{text:"🚫 封禁回执",callback_data:"cfg:blocked"}],
   [{text:"📊 统计",callback_data:"cfg:stats"},{text:"🛡 反广告",callback_data:"cfg:antispam"}],
   [{text:"屏蔽词",callback_data:"cfg:words"},{text:"封禁名单",callback_data:"cfg:banned"}],
-  [settingButton("🔗 用户来源","source")],
+  [settingButton("🔗 用户来源","source"),settingButton("🧪 实验功能","experiments")],
   [{text:"全部管理命令",callback_data:"cfg:help"}]
 ];
 function settingButton(text, route) {
@@ -1006,7 +1055,7 @@ export default {
     if (request.method === "GET" && url.pathname === "/debug") {
       return Response.json({
         worker: "telegram-two-way-bot",
-        version: "parallel-forward-v15",
+        version: "embedded-buttons-v16",
         hasBotToken: Boolean(env.BOT_TOKEN),
         hasAdminChatId: Boolean(env.ADMIN_CHAT_ID),
         hasWebhookSecret: Boolean(env.WEBHOOK_SECRET),
@@ -1133,7 +1182,9 @@ async function tg(method, body, env) {
   }
 
   if (!response.ok || !data.ok) {
-    throw new Error(`Telegram ${method} failed: ${data.description || response.status}`);
+    const error = new Error(`Telegram ${method} failed: ${data.description || response.status}`);
+    error.telegramStatus = data.error_code || response.status;
+    throw error;
   }
   return data.result;
 }
@@ -3153,7 +3204,7 @@ async function sendVerifyPrompt(message, env, force = false, discarded = false) 
     }
   }
   await deleteVerifyPrompts(userId,env);
-  const sent = await sendRich(env,userId,item,verificationButtons(code));
+  const sent = await sendActionCard(env,userId,item,verificationButtons(code));
   if (sent?.message_id && await canChat(userId,env)) {
     await tg("deleteMessage",{chat_id:message.chat.id,message_id:sent.message_id},env).catch(()=>{});
     return;
@@ -3476,6 +3527,13 @@ async function completeVerification(userId, env, ctx, extraMsgs = [], state = nu
 // 「🧮 答题验证」按钮走 callback，全程在 Telegram 内出题点选，
 // 不依赖任何外部网络。题目生成器、vquiz: 状态和
 // completeVerification 收尾与滑动验证共用防刷规则。
+function renderQuiz(env,chatId,code,question,mid=null) {
+  const options = question.options.map((text,i)=>({text:String(text),callback_data:"vq:"+i}));
+  return sendActionCard(env,chatId,{text:tr(code,"quiz")+"\n\n"+question.q},{
+    inline_keyboard:[options.slice(0,2),options.slice(2)]
+  },mid);
+}
+
 async function sendChatQuiz(userId, chatId, env, code) {
   let fails = 0;
   try {
@@ -3488,13 +3546,7 @@ async function sendChatQuiz(userId, chatId, env, code) {
   // 发新题前先删旧题，聊天里只留一道题；新题 ID 记录下来，
   // 验证通过时与提示消息一起删除。
   await deleteVerifyMessages(userId, env, ["vquiz_msgs"]);
-  const sent = await tg("sendMessage", {
-    chat_id: chatId,
-    text: tr(code,"quiz")+"\n\n"+question.q,
-    reply_markup: {
-      inline_keyboard: question.options.map((opt, i) => [{ text: opt, callback_data: `vq:${i}` }])
-    }
-  }, env);
+  const sent = await renderQuiz(env,chatId,code,question);
   if (sent && sent.message_id) {
     record.mid=sent.message_id;
     await hotPut(env,"vquiz:"+userId,JSON.stringify(record),360);
@@ -3547,6 +3599,15 @@ async function handleCallbackQuery(query, env, ctx) {
     await answer();
     const text = "/" + data.slice(4);
     const [cmd,...args] = text.split(" ");
+    if (cmd==="/experiments" && isOwner(query.from.id,env)) {
+      const show=(body,buttons)=>settingsCard(env,chat.id,messageId,body,settingsBack({inline_keyboard:buttons}));
+      if (["on","off"].includes(args[0]) && !await hotPut(env,EMBED_BUTTONS_KEY,args[0]==="on"?"1":"0"))
+        return show("保存失败，请重试。",[[settingButton("重试","experiments")]]);
+      const enabled=await hotGet(env,EMBED_BUTTONS_KEY)==="1";
+      return show("🧪 实验功能 · Bot API 10.3\n\n消息内嵌按钮 · "+(enabled?"已开启":"已关闭")+
+        "\n开启后，新发的验证、答题和解封申请会在消息正文内显示按钮。部分格式会使用原按钮。旧版客户端可能无法显示新按钮。",
+        [[settingButton(enabled?"关闭消息内嵌按钮":"开启消息内嵌按钮",enabled?"experiments off":"experiments on")]]);
+    }
     if(cmd==="/s" && isOwner(query.from.id,env)){
       const [sid,index,...rest]=args;
       if(!/^[0-5]$/.test(index) || !/^[a-f0-9]{12}$/.test(sid)) return;
@@ -3792,14 +3853,7 @@ async function handleCallbackQuery(query, env, ctx) {
       await answer(tr(code,"wrong"));
     if (messageId) {
       try {
-        await tg("editMessageText", {
-          chat_id: chat.id,
-          message_id: messageId,
-          text: tr(code,"quiz")+"\n\n"+question.q,
-          reply_markup: {
-            inline_keyboard: question.options.map((opt, i) => [{ text: opt, callback_data: `vq:${i}` }])
-          }
-        }, env);
+        await renderQuiz(env,chat.id,code,question,messageId);
       } catch {}
     }
     return;
