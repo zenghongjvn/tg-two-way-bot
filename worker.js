@@ -240,12 +240,16 @@ function uiLanguage(code) {
 function tr(code,key) {
   return UI[uiLanguage(code)][FIELDS.indexOf(key)];
 }
-async function template(env,kind,code,editing=false) {
+async function template(env,kind,code,editing=false,sid=null) {
   const legacy = kind==="ack" ? JSON.parse(await hotGet(env,"receipt") || "null") : null;
   if (legacy?.off && !editing) return legacy;
   const keys = localeKeys(code || "en");
   // Simplified and traditional Chinese have independent built-in templates.
   if (keys.includes("zh-hant") && keys.includes("zh")) keys.splice(keys.indexOf("zh"),1);
+  if(sid) for(const k of keys){
+    const custom=await hotGet(env,"src:"+sid+":"+kind+":"+k);
+    if(custom) return JSON.parse(custom);
+  }
   for (const k of keys) {
     const raw=await hotGet(env,kind+":"+k);
     if (raw) return JSON.parse(raw);
@@ -286,7 +290,7 @@ function verificationButtons(code) {
   ]]};
 }
 async function showVerified(env,id,code,original) {
-  const item = await template(env,"verified",code);
+  const item = await template(env,"verified",code,false,await sourceId(env,id));
   if (original?.message_id) {
     const base = {chat_id:Number(id),message_id:original.message_id,reply_markup:{inline_keyboard:[]}};
     try {
@@ -305,7 +309,7 @@ async function receiptSeconds(env) {
   return Number.isInteger(seconds) && seconds>=0 && seconds<=25 ? seconds : null;
 }
 async function sendReceipt(env,id,code,first=false,ctx) {
-  const item = await template(env,"ack",code);
+  const item = await template(env,"ack",code,false,await sourceId(env,id));
   if (item.off || (item.builtin && !first)) return;
   const sent = await sendRich(env,id,item);
   const seconds = await receiptSeconds(env) ?? (item.builtin ? 5 : 0);
@@ -318,47 +322,128 @@ async function sendReceipt(env,id,code,first=false,ctx) {
 const SOURCE_RE=/^[A-Za-z0-9_-]{1,64}$/;
 async function sourceLabel(env,id) {
   const tag=await hotGet(env,cardKey(env,id,"source"));
-  if (!tag) return "未携带来源参数";
+  if (!tag || tag==="!") return "未携带来源参数";
   const label=await hotGet(env,"source_label:"+tag);
   return label ? label+" ("+tag+")" : tag;
 }
 
-async function rememberSource(env,message) {
+async function rememberSource(env,message,existing=false) {
   const payload=message.text?.trim().match(/^\/start(?:@\w+)?\s+([a-zA-Z0-9_-]{1,64})$/)?.[1];
-  if (!payload) return;
+  // A bare first /start is a permanent organic attribution too.
+  const first=existing ? "!" : payload || "!";
   const key=cardKey(env,message.from.id,"source");
   if (await d1Available(env)) {
-    const result=await env.BOT_DB.prepare("INSERT OR IGNORE INTO hot_kv (key,value,expires_at) VALUES (?,?,NULL)").bind(key,payload).run();
+    const result=await env.BOT_DB.prepare("INSERT OR IGNORE INTO hot_kv (key,value,expires_at) VALUES (?,?,NULL)").bind(key,first).run();
     return !!result.meta.changes;
   }
-  if (!await hotGet(env,key)) return hotPut(env,key,payload);
+  if (!await hotGet(env,key)) return hotPut(env,key,first);
 }
 
-async function sourceSettings(env,say,arg) {
-  const [tag,...words]=arg.trim().split(/\s+/);
-  const label=words.join(" ");
-  const key="source_label:"+tag;
+async function sourceId(env,id) {
+  const tag=await hotGet(env,cardKey(env,id,"source"));
+  return tag && tag!=="!" && await hotGet(env,"source_id:"+tag);
+}
+async function exempt(env,id) {
+  const sid=await sourceId(env,id);
+  return !!sid && await hotGet(env,"src:"+sid+":skip")==="1" &&
+    !await hotGet(env,cardKey(env,id,"generation"));
+}
+async function canChat(id,env,state=null) {
+  return await isVerified(id,env,state) || await exempt(env,id);
+}
+async function canSync(id,env) {
+  const state=await loadUserState(env,id);
+  return await canChat(id,env,state) && !await isBanned(id,env,state) &&
+    !await isTopicClosed(id,env,state) && !await isMuted(id,env,state);
+}
+async function sourceTag(env,sid) {
+  if (!/^[a-f0-9]{12}$/.test(sid)) return null;
+  const tag=await hotGet(env,"source_tag:"+sid);
+  return tag && await hotGet(env,"source_id:"+tag)===sid ? tag : null;
+}
+const sourceKinds=["welcome","returning","verify","verified","ack","blocked"];
+function sourceRoute(sid,route) {
+  if (route==="settings") return "source !"+sid;
+  const [kind,...rest]=route.split(" ");
+  return ["s",sid,sourceKinds.indexOf(kind),...rest].join(" ");
+}
+async function sourceSettings(env,say,arg,owner) {
+  let [tag,...words]=arg.trim().split(/\s+/);
+  let action="",sid;
   const back=settingsBack(null,"source");
-  if (tag) {
-    if (!SOURCE_RE.test(tag) || label.length>64)
-      return say("来源参数限 1–64 位英文字母、数字、下划线和短横线。名称最多 64 字。",back);
-    if (label==="reset") {
-      await hotDelete(env,key);
-      return say("已移除名称。卡片将显示原始参数。",back);
-    }
-    if (label && !await hotPut(env,key,label)) return say("保存失败，请重试。",back);
-    const bot=await tg("getMe",{},env);
-    return say("用户来源 · "+(await hotGet(env,key)||tag)+"\n\nhttps://t.me/"+bot.username+"?start="+tag+"\n\n移除名称 /source "+tag+" reset",back);
+  const expired=()=>say("来源已删除或页面已过期。",back);
+  if (!tag || tag==="#") {
+    const page=Math.max(0,parseInt(words[0],10)||0);
+    const {results}=await env.BOT_DB.prepare(
+      "SELECT rowid AS rid,key,value FROM hot_kv WHERE key GLOB 'source_label:*' ORDER BY key LIMIT 9 OFFSET ?"
+    ).bind(page*8).all();
+    const rows=results.slice(0,8).map(r=>[settingButton(r.key.slice(13)+" · "+r.value,"source @"+r.rid)]);
+    const pages=[];
+    if(page) pages.push(settingButton("上一页","source # "+(page-1)));
+    if(results.length>8) pages.push(settingButton("下一页","source # "+(page+1)));
+    if(pages.length) rows.push(pages);
+    rows.push([settingButton("＋ 添加来源","source +")]);
+    return say("🔗 用户来源\n\n仅首次 /start 匹配，未带参数也会锁定。点击来源可修改卡片文本、验证和多语言应答语。\n也可发送 /source bio 账号简介",settingsBack({inline_keyboard:rows}));
   }
-  const rows=await env.BOT_DB.prepare("SELECT key,value FROM hot_kv WHERE key LIKE 'source\\_label:%' ESCAPE '\\' ORDER BY key LIMIT 30").all();
-  return say(["🔗 用户来源","在私聊发送 /source bio 账号简介 即可生成链接。首次携带的参数会记在用户卡片上。","",...rows.results.map(r=>r.key.slice(13)+" · "+r.value)].join("\n"),settingsBack());
+  const input=async(target,body,parent)=>{
+    const sent=await say(body,settingsBack(null,parent));
+    if (!await hotPut(env,"settings_input:"+owner,JSON.stringify({target,card:sent.message_id}),600))
+      return say("保存编辑状态失败，请重试。",back);
+  };
+  if(tag==="+") return input("newSource","请在 10 分钟内发送参数和卡片文本，例如\nbio 账号简介","source");
+  if(/^@\d+$/.test(tag)){
+    const row=await env.BOT_DB.prepare("SELECT key FROM hot_kv WHERE rowid=? AND key GLOB 'source_label:*'").bind(Number(tag.slice(1))).first();
+    if(!row) return expired();
+    tag=row.key.slice(13);
+  } else if(tag.startsWith("!")){
+    sid=tag.slice(1);
+    tag=await sourceTag(env,sid);
+    if(!tag) return expired();
+    action=words.shift();
+    words=[];
+  }
+  const label=words.join(" ");
+  if(!SOURCE_RE.test(tag)||label.length>64)
+    return say("参数限 1–64 位英文字母、数字、下划线和短横线。卡片文本最多 64 字。",back);
+  const key="source_label:"+tag;
+  sid=sid || await hotGet(env,"source_id:"+tag);
+  if(action==="delete" || label==="reset"){
+    const queries=[env.BOT_DB.prepare("DELETE FROM hot_kv WHERE key IN (?,?)").bind(key,"source_id:"+tag)];
+    if(sid) queries.push(env.BOT_DB.prepare("DELETE FROM hot_kv WHERE key=? OR key GLOB ?").bind("source_tag:"+sid,"src:"+sid+":*"));
+    await env.BOT_DB.batch(queries);
+    return say("已删除来源设置。历史来源参数保留，未验证用户需验证。",back);
+  }
+  const name=label || await hotGet(env,key) || tag;
+  if(!sid){
+    sid=crypto.randomUUID().replaceAll("-","").slice(0,12);
+    if(!await hotPut(env,"source_tag:"+sid,tag) || !await hotPut(env,"source_id:"+tag,sid)) return say("保存失败。",back);
+  }
+  if(!action && !await hotPut(env,key,name)) return say("保存失败。",back);
+  const base="source !"+sid;
+  const btn=(text,a)=>settingButton(text,base+" "+a);
+  if(action==="rename") return input("rename:"+sid,"当前卡片文本\n"+name+"\n\n请在 10 分钟内发送新文本，最多 64 字。",base);
+  if(action==="confirm" || action==="warn"){
+    const del=action==="confirm";
+    return say(tag+" · "+(del?"删除此来源的文本、验证设置和全部语言应答语？":"任何获得该链接的人都可能免验证，包括已记录此来源的用户。被删除后重新联系的用户仍须验证。确认关闭验证？"),
+      settingsBack({inline_keyboard:[[btn(del?"确认删除":"确认免验证",del?"delete":"skip")]]},base));
+  }
+  const skipKey="src:"+sid+":skip";
+  if(["skip","require"].includes(action) && !await hotPut(env,skipKey,action==="skip"?"1":"0")) return say("保存失败。",back);
+  const skip=await hotGet(env,skipKey)==="1";
+  const bot=await tg("getMe",{},env);
+  const rows=[[btn("修改卡片文本","rename"),btn(skip?"开启验证":"关闭验证",skip?"require":"warn")]];
+  const buttons=sourceKinds.map(k=>settingButton(LABEL[k],sourceRoute(sid,k)));
+  while(buttons.length) rows.push(buttons.splice(0,2));
+  rows.push([btn("删除来源","confirm")]);
+  return say("🔗 "+name+"\nhttps://t.me/"+bot.username+"?start="+tag+"\n\n"+(skip?"免验证 · 首次进入显示首次欢迎语":"需要验证")+
+    "\n未自定义的语言沿用全局设置。回执开关、删除时间和验证提示开关全局共用。",settingsBack({inline_keyboard:rows},"source"));
 }
 
 async function appealCard(env,id,code,step,msg=null) {
   const key=cardKey(env,id,"appeal");
   const last=JSON.parse(await hotGet(env,key)||"null");
   const language=code || last?.language || (await getProfile(env,id))?.language || "en";
-  const receipt = step==="blocked" ? await template(env,"blocked",language) : null;
+  const receipt = step==="blocked" ? await template(env,"blocked",language,false,await sourceId(env,id)) : null;
   const text = receipt?.text || tr(language,step);
   const entities = receipt?.entities || [];
   const markup={inline_keyboard:[]};
@@ -388,7 +473,7 @@ async function notifyBan(env,id,code) {
 }
 
 function topicTitle(user) {
-  return Array.from(user.username ? "@"+user.username :
+  return Array.from(user.username ? user.username :
     [user.first_name,user.last_name].filter(Boolean).join(" ").trim() || user.display || "访客").slice(0,120).join("");
 }
 
@@ -662,7 +747,16 @@ async function privateSettings(message, env, cmd, arg, authorized=false) {
   const id = message.from.id;
   const card = message.settingsCardId;
   await removePreview(env,id,card);
-  const say = (text, markup, entities) => settingsCard(env,id,card,text,markup,entities);
+  const sid=message.sourceScope;
+  const prefix=sid ? "src:"+sid+":" : "";
+  const tag=sid && await sourceTag(env,sid);
+  if(sid && !tag) return settingsCard(env,id,card,"来源已删除。",settingsBack(null,"source"));
+  const say = (text, markup, entities) => {
+    if(sid) for(const b of markup.inline_keyboard.flat()){
+      b.callback_data="cfg:"+sourceRoute(sid,b.callback_data.slice(4));
+    }
+    return settingsCard(env,id,card,text,markup,entities);
+  };
 
   const prompt = message.reply_to_message;
   const legacyEdit = prompt?.from?.is_bot && prompt.text?.startsWith("⚙️ 编辑");
@@ -676,8 +770,24 @@ async function privateSettings(message, env, cmd, arg, authorized=false) {
     const session = previous ? {target:previous} : JSON.parse(await hotGet(env,key) || "null");
     if (session && (!prompt || previous || prompt.message_id===session.card)) {
       const {target} = session;
-      const [kind,lang] = target.split(":");
-      const back = settingsBack(null, target==="timer" ? "ack timer" : kind+" "+lang+" view");
+      const next={...message,reply_to_message:null,settingsCardId:session.card};
+      if(target==="newSource" || target.startsWith("rename:")){
+        const name=message.text?.trim()||"";
+        const old=target==="newSource" ? null : await sourceTag(env,target.split(":")[1]);
+        await hotDelete(env,key);
+        if(cmd==="/cancel" || (target!=="newSource" && !old)) return privateSettings(next,env,"/source","",true);
+        if(!name || name==="reset" || (!old && (!SOURCE_RE.test(name.split(/\s+/)[0]) || /\sreset$/.test(name))))
+          return settingsCard(env,id,session.card,"请输入有效文本，reset 为保留字。",settingsBack(null,"source"));
+        return privateSettings(next,env,"/source",old ? old+" "+name:name,true);
+      }
+      const parts=target.split(":");
+      const scope=parts[0]==="src" ? parts[1] : null;
+      if(scope && !await sourceTag(env,scope)){
+        await hotDelete(env,key);
+        return privateSettings(next,env,"/source","",true);
+      }
+      const [kind,lang] = scope ? parts.slice(2):parts;
+      const back = settingsBack(null, scope ? sourceRoute(scope,kind+" "+lang+" view") : target==="timer" ? "ack timer" : kind+" "+lang+" view");
       const report = text => settingsCard(env,id,session.card,text,back);
       if (cmd!=="/cancel") {
         if (target==="timer") {
@@ -697,7 +807,7 @@ async function privateSettings(message, env, cmd, arg, authorized=false) {
       await hotDelete(env,previous ? "edit:"+id+":"+prompt.message_id : key);
       const route = target==="timer" ? "/ack" : "/"+kind;
       return privateSettings({...message,reply_to_message:null,settingsCardId:session.card,
-        notice:cmd==="/cancel" ? "已取消" : "已保存"},env,route,target==="timer"?"timer":lang+" view",true);
+        sourceScope:scope,notice:cmd==="/cancel" ? "已取消" : "已保存"},env,route,target==="timer"?"timer":lang+" view",true);
     }
     if (legacyEdit) return say("编辑已结束。",settingsBack());
   }
@@ -706,7 +816,7 @@ async function privateSettings(message, env, cmd, arg, authorized=false) {
     if (activeInput.card!==card) await removePreview(env,id,activeInput.card);
     await hotDelete(env,key);
   }
-  if (cmd==="/source") return sourceSettings(env,say,arg);
+  if (cmd==="/source") return sourceSettings(env,say,arg,id);
   if (cmd==="/settings") {
     if (!card) await tg("setMyCommands",{commands:PRIVATE_COMMANDS,scope:{type:"chat",chat_id:id}},env).catch(()=>{});
     return say("⚙️ 机器人设置\n\n选择要修改的内容。欢迎语、验证和回执可按语言单独设置。\n封禁和解封请在管理群操作。",{inline_keyboard:PANEL});
@@ -719,20 +829,20 @@ async function privateSettings(message, env, cmd, arg, authorized=false) {
   const kind=cmd.slice(1);
   const [selected,action] = locale(arg).split(/\s+/);
   const lang = selected==="default" ? "en" : selected;
-  const notice = message.notice ? message.notice+"\n\n" : "";
+  const notice = (tag ? "🔗 "+tag+"\n":"")+(message.notice ? message.notice+"\n\n" : "");
   const input = async (target,body,back,entities) => {
     const sent = await say(body,settingsBack(null,back),entities);
     if (!await hotPut(env,key,JSON.stringify({target,card:sent.message_id}),600))
       return settingsCard(env,id,sent.message_id,"编辑暂不可用，请重试。",settingsBack(null,back));
     return sent;
   };
-  if (kind==="verify" && ["hide","show"].includes(lang)) {
+  if (!sid && kind==="verify" && ["hide","show"].includes(lang)) {
     const hide = lang==="hide";
     if (!await hotPut(env,"verify_hint_hidden",hide?"1":"0"))
       return say("保存失败，请重试。",settingsBack(null,"verify"));
     return privateSettings({...message,notice:hide?"已移除提示文字，验证按钮已保留":"已恢复验证提示"},env,cmd,"",true);
   }
-  if (kind==="ack") {
+  if (!sid && kind==="ack") {
     if (lang==="custom") return input("timer","⏱ 自定义删除时间\n\n直接发送 1–25 之间的整数，单位为秒。","ack timer");
     if (lang==="timer") {
       if (action!==undefined) {
@@ -749,21 +859,21 @@ async function privateSettings(message, env, cmd, arg, authorized=false) {
     }
   }
   if (!/^[a-z]{2,3}(-[a-z0-9]{2,8})*$/.test(lang) || lang.length>30) {
-    const saved=await configuredLanguages(env,kind);
+    const saved=await configuredLanguages(env,prefix+kind);
     const languages=[...new Set([...Object.keys(UI),...saved])];
     const buttons=languages.map(k=>{
       const name=LANGUAGE_NAMES[Object.keys(UI).indexOf(k)] || k;
       return settingButton((saved.has(k)?"✅ ":"")+name,kind+" "+k+" view");
     });
-    const rows = kind==="ack" ? await receiptPanel(env,say) : [];
-    if (kind==="verify") {
+    const rows = !sid && kind==="ack" ? await receiptPanel(env,say) : [];
+    if (!sid && kind==="verify") {
       const hidden = await hotGet(env,"verify_hint_hidden")==="1";
       rows.push([settingButton(hidden ? "显示验证提示" : "移除验证提示",hidden ? "verify show" : "verify hide")]);
     }
     while (buttons.length) rows.push(buttons.splice(0,2));
-    return say(notice+LABEL[kind]+" · 选择语言\n\n✅ 表示已自定义。未设置时使用该语言内置文案。\n添加其他语言可发送 "+cmd+" it。",settingsBack({inline_keyboard:rows}));
+    return say(notice+LABEL[kind]+" · 选择语言\n\n✅ 表示已自定义。未设置时"+(sid?"沿用全局设置。":"使用该语言内置文案。\n添加其他语言可发送 "+cmd+" it。"),settingsBack({inline_keyboard:rows}));
   }
-  const target=kind+":"+lang;
+  const target=prefix+kind+":"+lang;
   const parent=kind+" "+lang+" detail";
   if (action==="reset" || action==="delete") {
     await hotDelete(env,target);
@@ -774,12 +884,12 @@ async function privateSettings(message, env, cmd, arg, authorized=false) {
     if (await hotGet(env,target)) return say("删除失败，请重试。",settingsBack(null,parent));
     return privateSettings({...message,notice:"已恢复 "+lang+" 默认内容"},env,cmd,"",true);
   }
-  if (action==="confirm") return say("删除 "+LABEL[kind]+" ("+lang+") 的自定义内容？\n删除后将使用内置文案。",settingsBack({
+  if (action==="confirm") return say("删除 "+LABEL[kind]+" ("+lang+") 的自定义内容？\n删除后将"+(sid?"沿用全局设置。":"使用内置文案。"),settingsBack({
     inline_keyboard:[[settingButton("确认删除",kind+" "+lang+" delete")]]
   },parent));
-  const item=await template(env,kind,lang,true);
+  const item=await template(env,kind,lang,true,sid);
   const saved=!!await hotGet(env,target) || (target==="ack:zh" && JSON.parse(await hotGet(env,"receipt")||"null")?.text);
-  const title=notice+LABEL[kind]+" · "+lang+"  "+(saved?"✅ 已自定义":"内置默认");
+  const title=notice+LABEL[kind]+" · "+lang+"  "+(saved?"✅ 已自定义":sid?"沿用全局":"内置默认");
   const buttons=[[settingButton("✏️ 修改内容",kind+" "+lang+" edit")]];
   if (saved) buttons.push([settingButton("删除此语言应答语",kind+" "+lang+" confirm")]);
   const view=["view","preview","detail"].includes(action);
@@ -895,7 +1005,7 @@ export default {
     if (request.method === "GET" && url.pathname === "/debug") {
       return Response.json({
         worker: "telegram-two-way-bot",
-        version: "verified-inbox-v11",
+        version: "first-source-v12",
         hasBotToken: Boolean(env.BOT_TOKEN),
         hasAdminChatId: Boolean(env.ADMIN_CHAT_ID),
         hasWebhookSecret: Boolean(env.WEBHOOK_SECRET),
@@ -2234,7 +2344,7 @@ async function handleMessageReaction(reaction, env) {
     const messageId = reaction.message_id;
     if (!chatId || !messageId) return;
     if (reaction.chat.type==="private" && await privateRole(chatId,env)!==false) return;
-    if (reaction.chat.type==="private" && !await isVerified(String(chatId),env)) return;
+    if (reaction.chat.type==="private" && !await canSync(String(chatId),env)) return;
     const target = await resolveReplyTarget(env, chatId, messageId);
     if (!target) return;
     const reactions = (reaction.new_reaction || [])
@@ -2614,7 +2724,7 @@ async function handleEditedMessage(edited, env) {
   if (edited.from && botId && edited.from.id === botId) return;
 
   if (edited.chat.type==="private" && await privateRole(edited.chat.id,env)!==false) return;
-  if (edited.chat.type==="private" && !await isVerified(String(edited.chat.id),env)) return;
+  if (edited.chat.type==="private" && !await canSync(String(edited.chat.id),env)) return;
   let target = await resolveReplyTarget(env, edited.chat.id, edited.message_id);
   if (!target) {
     // 对应关系在转发时写入；刚转发完一两秒内就编辑，KV 兜底路径
@@ -3001,9 +3111,10 @@ async function sendVerifyPrompt(message, env, force = false, discarded = false) 
   }
 
   const code = message.from.language_code;
-  const item = {...await greeting(env,code)};
+  const sid=await sourceId(env,message.from.id);
+  const item = {...await template(env,"welcome",code,false,sid)};
   const field = item.photo ? "caption" : "text";
-  const hint = discarded ? {text:VERIFY_FIRST[uiLanguage(code)]} : await hotGet(env,"verify_hint_hidden")==="1" ? null : await template(env,"verify",code);
+  const hint = discarded ? {text:VERIFY_FIRST[uiLanguage(code)]} : await hotGet(env,"verify_hint_hidden")==="1" ? null : await template(env,"verify",code,false,sid);
   if (hint) {
     const original = item[field] || "";
     const combined = original ? original+"\n\n"+hint.text : hint.text;
@@ -3404,6 +3515,11 @@ async function handleCallbackQuery(query, env, ctx) {
     await answer();
     const text = "/" + data.slice(4);
     const [cmd,...args] = text.split(" ");
+    if(cmd==="/s" && isOwner(query.from.id,env)){
+      const [sid,index,...rest]=args;
+      if(!/^[0-5]$/.test(index) || !/^[a-f0-9]{12}$/.test(sid)) return;
+      return privateSettings({chat,from:query.from,text,sourceScope:sid,settingsCardId:messageId},env,"/"+sourceKinds[index],rest.join(" "),true);
+    }
     if (cmd==="/start" || (!Object.hasOwn(LABEL,cmd.slice(1)) && !ADMIN_COMMAND_NAMES.has(cmd) && !["/settings","/help","/source"].includes(cmd))) return;
     await privateSettings({chat,from:query.from,text,settingsCardId:messageId},env,cmd,args.join(" "),true);
     return;
@@ -3770,7 +3886,7 @@ async function processUserMessage(message, env, opts = {}) {
   const state = opts.state || await loadUserState(env, userId);
 
   if (await isBanned(userId, env, state)) return;
-  if (!await isVerified(userId,env,state)) throw new Error("Verification required");
+  if (!await canChat(userId,env,state)) throw new Error("Verification required");
 
   const saved = await saveProfile(message.from, env, state);
   const text = message.text || message.caption || "";
@@ -3964,13 +4080,13 @@ async function handleMessage(message, env, ctx) {
   }
   if (cmd === "/start") {
     const state = await loadUserState(env,userId);
-    const newSource=await rememberSource(env,message);
+    const newSource=await rememberSource(env,message,!!(state?.verified || state?.topicThreadId));
     if (await isBanned(userId,env,state) || await isTopicClosed(userId,env,state)) {
       return notifyBan(env,userId,message.from.language_code);
     }
-    const verified = await isVerified(userId,env,state);
+    const verified = await canChat(userId,env,state);
     const greetingTask = verified
-      ? template(env,"returning",message.from.language_code).then(item=>sendRich(env,userId,item))
+      ? template(env,newSource && !state?.verified ? "welcome":"returning",message.from.language_code,false,await sourceId(env,userId)).then(item=>sendRich(env,userId,item))
       : sendVerifyPrompt(message,env,true);
     if (verified) {
       await Promise.all([greetingTask,startTopic(message,env,state,newSource).catch(()=>console.warn("Topic unavailable"))]);
@@ -3990,7 +4106,7 @@ async function handleMessage(message, env, ctx) {
   const banned = await isBanned(userId,env,state) || await isTopicClosed(userId,env,state);
 
   // Only the verification and appeal flows may consume unverified input.
-  const verifiedKnown = await isVerified(userId,env,state);
+  const verifiedKnown = await canChat(userId,env,state);
   const appealReady = banned && await getAppealState(env,userId,state)==="await_text";
   if (!verifiedKnown && !appealReady) {
     if (banned) return notifyBan(env,userId,message.from.language_code);
@@ -4136,7 +4252,7 @@ async function handleAdminMessage(message, env) {
   if (!threadId || !message.message_id) return;
 
   const userId = await getTopicUser(env, threadId);
-  if (userId && !await isVerified(userId,env)) return;
+  if (userId && !await canChat(userId,env)) return;
   if (!userId) return;
 
   // 管理员在话题里引用了某条消息时，把它解析成用户侧对应的消息 id，
